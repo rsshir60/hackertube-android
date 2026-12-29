@@ -777,14 +777,14 @@ class NewPipeVideoExtractor(
     }
 
     private fun codecRank(codec: String, preferred: String): Int {
-        val c = codec.lowercase()
-        val p = preferred.uppercase()
+        val c = codec.lowercase(Locale.ROOT)
+        val p = preferred.uppercase(Locale.ROOT)
         return when {
             p == "AV1" && c.startsWith("av01") -> 3
             p == "VP9" && (c.startsWith("vp9") || c.startsWith("vp09")) -> 3
             p == "H264" && c.startsWith("avc1") -> 3
             c.startsWith("avc1") -> 2
-            c.startsWith("av01") -> 1
+            c.startsWith("vp9") || c.startsWith("vp09") -> 1
             else -> 0
         }
     }

@@ -57,6 +57,15 @@ data class PlaybackProgress(
     val bufferedMs: Long = 0L
 )
 
+data class PlaybackCandidate(
+    val uri: String,
+    val mimeType: String?,
+    val qualityLabel: String,
+    val audioOverlayUrl: String? = null,
+    val audioOverlayMime: String? = null,
+    val preferredAudioLanguage: String? = null
+)
+
 data class PlayerUiState(
     val currentVid: String? = null,
     val title: String = "",
@@ -64,6 +73,7 @@ data class PlayerUiState(
     val thumbnailUrl: String = "",
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
+    val loadingStage: String? = null,
     val isPlayingOffline: Boolean = false,
     val audioOnly: Boolean = false,
     val videoAspectRatio: Float = 16f / 9f,
@@ -102,9 +112,19 @@ class PlayerController(
     private var loadJob: Job? = null
     private var sponsorJob: Job? = null
     private var undoClearJob: Job? = null
+    private var connectTimeoutJob: Job? = null
     private var resumeWriteCounter = 0
     private var savedVolumeBeforeMute = 1.0f
-    private var recoveryAttempts = 0
+    private var urlRefreshedForCurrentVideo = false
+    private var playbackCandidates: List<PlaybackCandidate> = emptyList()
+    private var candidateIndex = 0
+    private var lastPlaybackSpeed = 1.0f
+    private var lastMaxHeight = 0
+    private var activeSubtitleUrl: String? = null
+    private var activeSubtitleLang: String? = null
+    private var activeSubtitleExt: String? = null
+    private var lastBufferingCheckPos = -1L
+    private var bufferingStallTicks = 0
     private var lastStreamInfo: ExtractedStreamInfo? = null
     private var lastUndoneUuid: String? = null
     private var loadedMediaVid: String? = null
@@ -119,6 +139,10 @@ class PlayerController(
     private val _progress = MutableStateFlow(PlaybackProgress())
     val progress: StateFlow<PlaybackProgress> = _progress.asStateFlow()
 
+    // Reactive player handle so PlayerView attaches reliably when MediaController connects asynchronously.
+    private val _playerFlow = MutableStateFlow<Player?>(null)
+    val playerFlow: StateFlow<Player?> = _playerFlow.asStateFlow()
+
     val playerOrNull: Player?
         get() = mediaController
 
@@ -132,17 +156,45 @@ class PlayerController(
             val token = SessionToken(context, ComponentName(context, HackerTubePlaybackService::class.java))
             val future = MediaController.Builder(context, token).buildAsync()
             controllerFuture = future
+
+            connectTimeoutJob?.cancel()
+            connectTimeoutJob = scope.launch {
+                delay(CONNECT_TIMEOUT_MS)
+                if (mediaController == null) {
+                    val stale = controllerFuture
+                    controllerFuture = null
+                    _playerFlow.value = null
+                    try {
+                        stale?.let { MediaController.releaseFuture(it) }
+                    } catch (_: Exception) {
+                    }
+                    _state.value = _state.value.copy(
+                        isBuffering = false,
+                        loadingStage = null,
+                        error = "Could not connect to playback service"
+                    )
+                }
+            }
+
             future.addListener({
                 val ctrl = try {
                     future.get()
                 } catch (_: Exception) {
                     null
                 }
+                connectTimeoutJob?.cancel()
                 if (ctrl == null) {
                     controllerFuture = null
+                    _playerFlow.value = null
+                    _state.value = _state.value.copy(
+                        isBuffering = false,
+                        loadingStage = null,
+                        error = "Could not connect to playback service"
+                    )
                     return@addListener
                 }
                 mediaController = ctrl
+                _playerFlow.value = ctrl
                 ctrl.addListener(playerListener)
                 startTicker()
                 onReady?.invoke(ctrl)
@@ -157,20 +209,40 @@ class PlayerController(
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _state.value = _state.value.copy(isPlaying = isPlaying)
-            if (!isPlaying) persistResume()
+            if (isPlaying) resetStallWatchdog() else persistResume()
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            val buffering = playbackState == Player.STATE_BUFFERING
-            _state.value = _state.value.copy(isBuffering = buffering)
-            if (playbackState == Player.STATE_READY) {
-                recoveryAttempts = 0
-                val dur = mediaController?.duration?.coerceAtLeast(0L) ?: 0L
-                val nextProg = _progress.value.copy(durationMs = dur)
-                if (nextProg != _progress.value) _progress.value = nextProg
-                if (_state.value.error != null) _state.value = _state.value.copy(error = null)
-            } else if (playbackState == Player.STATE_ENDED) {
-                playNextInQueue()
+            when (playbackState) {
+                Player.STATE_BUFFERING -> {
+                    _state.value = _state.value.copy(
+                        isBuffering = true,
+                        loadingStage = _state.value.loadingStage ?: "Buffering…"
+                    )
+                }
+                Player.STATE_READY -> {
+                    resetStallWatchdog()
+                    urlRefreshedForCurrentVideo = false
+                    val dur = mediaController?.duration?.coerceAtLeast(0L) ?: 0L
+                    val nextProg = _progress.value.copy(durationMs = dur)
+                    if (nextProg != _progress.value) _progress.value = nextProg
+                    _state.value = _state.value.copy(
+                        isBuffering = false,
+                        loadingStage = null,
+                        error = null
+                    )
+                }
+                Player.STATE_ENDED -> {
+                    resetStallWatchdog()
+                    _state.value = _state.value.copy(isBuffering = false, loadingStage = null)
+                    playNextInQueue()
+                }
+                Player.STATE_IDLE -> {
+                    resetStallWatchdog()
+                    if (_state.value.error != null || loadedMediaVid == null) {
+                        _state.value = _state.value.copy(isBuffering = false, loadingStage = null)
+                    }
+                }
             }
         }
 
@@ -184,16 +256,18 @@ class PlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            resetStallWatchdog()
             val httpErr = generateSequence(error.cause) { it.cause }
                 .take(8)
                 .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
                 .firstOrNull()
             val is403 = httpErr?.responseCode == 403
             val vid = loadedMediaVid ?: _state.value.currentVid
-            // Mitigates NewPipe #13824 / #11102: transparently re-extract and resume on expired signed URL (HTTP 403).
-            if (is403 && vid != null && recoveryAttempts < 2 && !_state.value.isPlayingOffline) {
-                recoveryAttempts++
-                val pos = mediaController?.currentPosition ?: 0L
+            val pos = mediaController?.currentPosition?.coerceAtLeast(0L) ?: _progress.value.positionMs
+
+            // Refresh expired signed URLs once on HTTP 403 before walking backup candidates.
+            if (is403 && vid != null && !urlRefreshedForCurrentVideo && !_state.value.isPlayingOffline) {
+                urlRefreshedForCurrentVideo = true
                 val snapTitle = _state.value.title
                 val snapChannel = _state.value.channel
                 val snapThumb = _state.value.thumbnailUrl
@@ -201,6 +275,11 @@ class PlayerController(
                 val snapHeight = activePreferredHeight
                 val snapSub = activeSubtitleTrack
                 val snapAudio = activeAudioTrack
+                _state.value = _state.value.copy(
+                    isBuffering = true,
+                    loadingStage = "Refreshing stream URL…",
+                    error = null
+                )
                 scope.launch {
                     extractor.invalidate(vid)
                     if (_state.value.currentVid == vid) {
@@ -220,11 +299,59 @@ class PlayerController(
                 }
                 return
             }
+
+            if (tryNextCandidate(pos)) return
+
             _state.value = _state.value.copy(
                 isBuffering = false,
+                loadingStage = null,
                 error = error.localizedMessage ?: "Playback failed"
             )
         }
+    }
+
+    private fun tryNextCandidate(resumeMs: Long): Boolean {
+        if (_state.value.isPlayingOffline) return false
+        val vid = loadedMediaVid ?: _state.value.currentVid ?: return false
+        val nextIdx = candidateIndex + 1
+        if (nextIdx !in playbackCandidates.indices) return false
+        candidateIndex = nextIdx
+        val next = playbackCandidates[nextIdx]
+        resetStallWatchdog()
+        _state.value = _state.value.copy(
+            isBuffering = true,
+            loadingStage = "Trying backup stream (${nextIdx + 1}/${playbackCandidates.size})…",
+            error = null
+        )
+        val item = buildMediaItem(
+            vid = vid,
+            uri = Uri.parse(next.uri),
+            mimeType = next.mimeType,
+            title = _state.value.title,
+            channel = _state.value.channel,
+            thumb = _state.value.thumbnailUrl,
+            subtitleUri = activeSubtitleUrl?.let(Uri::parse),
+            subtitleLang = activeSubtitleLang,
+            subtitleExt = activeSubtitleExt,
+            audioOverlayUrl = next.audioOverlayUrl,
+            audioOverlayMime = next.audioOverlayMime
+        )
+        setMediaAndStart(
+            vid = vid,
+            item = item,
+            resumeMs = resumeMs,
+            speed = lastPlaybackSpeed,
+            offline = false,
+            qualityLabel = next.qualityLabel,
+            maxHeight = lastMaxHeight,
+            preferredAudioLanguage = next.preferredAudioLanguage
+        )
+        return true
+    }
+
+    private fun resetStallWatchdog() {
+        lastBufferingCheckPos = -1L
+        bufferingStallTicks = 0
     }
 
     fun playQueue(items: List<ActiveQueueItem>, startIndex: Int, audioOnly: Boolean = false) {
@@ -239,7 +366,10 @@ class PlayerController(
         lastUndoneUuid = null
         undoClearJob?.cancel()
         sponsorJob?.cancel()
-        recoveryAttempts = 0
+        resetStallWatchdog()
+        urlRefreshedForCurrentVideo = false
+        playbackCandidates = emptyList()
+        candidateIndex = 0
         activePreferredHeight = null
         activeSubtitleTrack = null
         activeAudioTrack = null
@@ -253,6 +383,7 @@ class PlayerController(
             queue = items,
             queueIndex = idx,
             isBuffering = true,
+            loadingStage = "Extracting stream…",
             audioTracks = emptyList(),
             selectedAudioTrackKey = null,
             selectedAudioTrackLabel = null,
@@ -289,8 +420,11 @@ class PlayerController(
         }
         val isNewVideo = prevVid != vid
         if (!bypassCache && isNewVideo) {
-            recoveryAttempts = 0
+            urlRefreshedForCurrentVideo = false
         }
+        resetStallWatchdog()
+        playbackCandidates = emptyList()
+        candidateIndex = 0
         activePreferredHeight = preferredQualityHeight
         activeSubtitleTrack = subtitleTrack
         activeAudioTrack = audioTrack
@@ -308,6 +442,7 @@ class PlayerController(
             channel = channel,
             thumbnailUrl = thumbnailUrl,
             isBuffering = true,
+            loadingStage = if (bypassCache) "Refreshing stream…" else "Extracting stream…",
             audioOnly = audioOnly,
             error = null,
             captchaUrl = null,
@@ -421,22 +556,22 @@ class PlayerController(
         when (val result = extractor.fetchStream(vid, bypassCache = bypassCache)) {
             is ExtractionResult.CaptchaRequired -> {
                 if (_state.value.currentVid == vid) {
-                    _state.value = _state.value.copy(isBuffering = false, captchaUrl = result.url)
+                    _state.value = _state.value.copy(isBuffering = false, loadingStage = null, captchaUrl = result.url)
                 }
             }
             is ExtractionResult.RateLimited -> {
                 if (_state.value.currentVid == vid) {
-                    _state.value = _state.value.copy(isBuffering = false, error = result.message)
+                    _state.value = _state.value.copy(isBuffering = false, loadingStage = null, error = result.message)
                 }
             }
             is ExtractionResult.Unavailable -> {
                 if (_state.value.currentVid == vid) {
-                    _state.value = _state.value.copy(isBuffering = false, error = result.reason)
+                    _state.value = _state.value.copy(isBuffering = false, loadingStage = null, error = result.reason)
                 }
             }
             is ExtractionResult.NetworkError -> {
                 if (_state.value.currentVid == vid) {
-                    _state.value = _state.value.copy(isBuffering = false, error = result.message)
+                    _state.value = _state.value.copy(isBuffering = false, loadingStage = null, error = result.message)
                 }
             }
             is ExtractionResult.Success -> {
@@ -459,11 +594,31 @@ class PlayerController(
                     val wantedKey = audioTrackKey(wanted)
                     audioOptions.firstOrNull { audioTrackKey(it) == wantedKey } ?: wanted
                 }
-                val source = pickPlayableSource(info, audioOnly, maxH, settings.preferredCodec, matchedAudio)
-                if (source.uri == null) {
-                    _state.value = _state.value.copy(isBuffering = false, error = "No playable stream URLs returned")
+                val candidates = buildPlaybackCandidates(
+                    info = info,
+                    audioOnly = audioOnly,
+                    maxHeight = maxH,
+                    preferredCodec = settings.preferredCodec,
+                    activeAudioTrack = matchedAudio,
+                    defaultAudio = extractor.selectBestAudio(info, preferM4a = true)
+                )
+                if (candidates.isEmpty()) {
+                    _state.value = _state.value.copy(
+                        isBuffering = false,
+                        loadingStage = null,
+                        error = "No playable stream URLs returned"
+                    )
                     return
                 }
+
+                playbackCandidates = candidates
+                candidateIndex = 0
+                val source = candidates.first()
+                lastPlaybackSpeed = settings.defaultPlaybackSpeed
+                lastMaxHeight = if (audioOnly) 0 else maxH
+                activeSubtitleUrl = subtitleTrack?.url?.takeIf { it.isNotBlank() }
+                activeSubtitleLang = subtitleTrack?.languageTag
+                activeSubtitleExt = subtitleTrack?.extension
 
                 val mediaItem = buildMediaItem(
                     vid = vid,
@@ -472,9 +627,9 @@ class PlayerController(
                     title = info.title.ifBlank { title },
                     channel = info.uploader.ifBlank { channel },
                     thumb = thumbnailUrl.ifBlank { info.thumbnailUrl },
-                    subtitleUri = subtitleTrack?.url?.let(Uri::parse),
-                    subtitleLang = subtitleTrack?.languageTag,
-                    subtitleExt = subtitleTrack?.extension,
+                    subtitleUri = activeSubtitleUrl?.let(Uri::parse),
+                    subtitleLang = activeSubtitleLang,
+                    subtitleExt = activeSubtitleExt,
                     audioOverlayUrl = source.audioOverlayUrl,
                     audioOverlayMime = source.audioOverlayMime
                 )
@@ -482,6 +637,7 @@ class PlayerController(
                     title = info.title.ifBlank { title },
                     channel = info.uploader.ifBlank { channel },
                     chapters = info.chapters,
+                    loadingStage = "Connecting player…",
                     activeSubtitleTag = subtitleTrack?.languageTag,
                     audioTracks = audioOptions,
                     selectedAudioTrackKey = matchedAudio?.let(::audioTrackKey),
@@ -494,119 +650,12 @@ class PlayerController(
                     speed = settings.defaultPlaybackSpeed,
                     offline = false,
                     qualityLabel = source.qualityLabel,
-                    maxHeight = if (audioOnly) 0 else maxH,
+                    maxHeight = lastMaxHeight,
                     preferredAudioLanguage = source.preferredAudioLanguage
                 )
                 libraryRepo.markWatched(vid, info.durationSeconds * 1000L)
             }
         }
-    }
-
-    private data class PlayableSource(
-        val uri: String?,
-        val mimeType: String?,
-        val qualityLabel: String,
-        val audioOverlayUrl: String? = null,
-        val audioOverlayMime: String? = null,
-        val preferredAudioLanguage: String? = null
-    )
-
-    private fun pickPlayableSource(
-        info: ExtractedStreamInfo,
-        audioOnly: Boolean,
-        maxHeight: Int,
-        preferredCodec: String,
-        selectedAudioTrack: StreamTrack?
-    ): PlayableSource {
-        if (audioOnly) {
-            val audio = selectedAudioTrack ?: extractor.selectBestAudio(info, preferM4a = true)
-            val langSuffix = selectedAudioTrack?.let { " • ${audioTrackLabel(it)}" }.orEmpty()
-            return PlayableSource(
-                uri = audio?.url,
-                mimeType = audio?.mimeType,
-                qualityLabel = if (audio != null) "Audio ${audio.bitrate / 1000}k$langSuffix" else "Audio"
-            )
-        }
-        if (info.isLive && !info.hlsUrl.isNullOrBlank()) {
-            return PlayableSource(
-                uri = info.hlsUrl,
-                mimeType = MimeTypes.APPLICATION_M3U8,
-                qualityLabel = "LIVE HLS",
-                preferredAudioLanguage = selectedAudioTrack?.audioLanguageTag
-            )
-        }
-        // When user explicitly selected an audio language track, prefer video-only + MergingMediaSource
-        // so ExoPlayer plays the exact chosen audio track without ambiguity.
-        if (selectedAudioTrack != null) {
-            val cap = if (maxHeight <= 0) Int.MAX_VALUE else maxHeight
-            val videoOnly = info.videoOnlyStreams
-                .filter { it.url.isNotBlank() && it.height in 1..cap }
-                .sortedWith(
-                    compareByDescending<StreamTrack> { it.height }
-                        .thenByDescending {
-                            val c = it.codec.lowercase()
-                            when {
-                                preferredCodec.equals("AV1", true) && c.startsWith("av01") -> 3
-                                preferredCodec.equals("VP9", true) && (c.startsWith("vp9") || c.startsWith("vp09")) -> 3
-                                preferredCodec.equals("H264", true) && c.startsWith("avc1") -> 3
-                                c.startsWith("avc1") -> 2
-                                c.startsWith("av01") -> 1
-                                else -> 0
-                            }
-                        }
-                        .thenByDescending { it.fps }
-                )
-                .firstOrNull()
-            if (videoOnly != null) {
-                return PlayableSource(
-                    uri = videoOnly.url,
-                    mimeType = videoOnly.mimeType,
-                    qualityLabel = "${videoOnly.height}p • ${audioTrackLabel(selectedAudioTrack)}",
-                    audioOverlayUrl = selectedAudioTrack.url,
-                    audioOverlayMime = selectedAudioTrack.mimeType,
-                    preferredAudioLanguage = selectedAudioTrack.audioLanguageTag
-                )
-            }
-            if (!info.dashMpdUrl.isNullOrBlank()) {
-                val lbl = if (maxHeight > 0) "Auto ≤${maxHeight}p" else "Auto DASH"
-                return PlayableSource(
-                    uri = info.dashMpdUrl,
-                    mimeType = MimeTypes.APPLICATION_MPD,
-                    qualityLabel = "$lbl • ${audioTrackLabel(selectedAudioTrack)}",
-                    preferredAudioLanguage = selectedAudioTrack.audioLanguageTag
-                )
-            }
-        }
-        if (!info.dashMpdUrl.isNullOrBlank()) {
-            val lbl = if (maxHeight > 0) "Auto ≤${maxHeight}p" else "Auto DASH"
-            return PlayableSource(info.dashMpdUrl, MimeTypes.APPLICATION_MPD, lbl)
-        }
-        // When DASH MPD is absent, pair adaptive video-only with best audio via MergingMediaSource
-        // so playback is never silent.
-        val (video, audio) = extractor.selectBestMuxedOrAdaptiveVideo(info, maxHeight, preferredCodec)
-        if (video != null && video.isVideoOnly && audio != null) {
-            return PlayableSource(
-                uri = video.url,
-                mimeType = video.mimeType,
-                qualityLabel = "${video.height}p",
-                audioOverlayUrl = audio.url,
-                audioOverlayMime = audio.mimeType
-            )
-        }
-        if (video != null && !video.isVideoOnly) {
-            return PlayableSource(video.url, video.mimeType, "${video.height}p")
-        }
-        val muxed = info.muxedVideoStreams
-            .filter { it.url.isNotBlank() && (maxHeight <= 0 || it.height <= maxHeight) }
-            .maxByOrNull { it.height }
-            ?: info.muxedVideoStreams.filter { it.url.isNotBlank() }.minByOrNull { it.height }
-        if (muxed != null) {
-            return PlayableSource(muxed.url, muxed.mimeType.ifBlank { MimeTypes.VIDEO_MP4 }, "${muxed.height}p")
-        }
-        if (!info.hlsUrl.isNullOrBlank()) {
-            return PlayableSource(info.hlsUrl, MimeTypes.APPLICATION_M3U8, "HLS")
-        }
-        return PlayableSource(null, null, "Auto")
     }
 
     private fun resolveSubtitleMime(uri: Uri, extension: String?): String {
@@ -638,11 +687,7 @@ class PlayerController(
             .setArtist(channel)
         if (thumb.isNotBlank()) metadataBuilder.setArtworkUri(Uri.parse(thumb))
 
-        val builder = MediaItem.Builder()
-            .setMediaId(vid)
-            .setUri(uri)
-            .setMediaMetadata(metadataBuilder.build())
-        if (!mimeType.isNullOrBlank()) builder.setMimeType(mimeType)
+        val reqMetaBuilder = MediaItem.RequestMetadata.Builder().setMediaUri(uri)
         if (!audioOverlayUrl.isNullOrBlank()) {
             val extras = Bundle().apply {
                 putString(HackerTubePlaybackService.EXTRA_AUDIO_URL, audioOverlayUrl)
@@ -650,9 +695,16 @@ class PlayerController(
                     putString(HackerTubePlaybackService.EXTRA_AUDIO_MIME, audioOverlayMime)
                 }
             }
-            builder.setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(extras).build())
+            reqMetaBuilder.setExtras(extras)
         }
-        if (subtitleUri != null) {
+
+        val builder = MediaItem.Builder()
+            .setMediaId(vid)
+            .setUri(uri)
+            .setMediaMetadata(metadataBuilder.build())
+            .setRequestMetadata(reqMetaBuilder.build())
+        if (!mimeType.isNullOrBlank()) builder.setMimeType(mimeType)
+        if (subtitleUri != null && subtitleUri.toString().isNotBlank()) {
             val subMime = resolveSubtitleMime(subtitleUri, subtitleExt)
             builder.setSubtitleConfigurations(
                 listOf(
@@ -718,6 +770,15 @@ class PlayerController(
 
     fun dismissCaptcha() {
         _state.value = _state.value.copy(captchaUrl = null)
+    }
+
+    fun reportPlaybackError(message: String) {
+        resetStallWatchdog()
+        _state.value = _state.value.copy(
+            isBuffering = false,
+            loadingStage = null,
+            error = message
+        )
     }
 
     fun togglePlayPause() {
@@ -877,6 +938,13 @@ class PlayerController(
         undoClearJob?.cancel()
         restoreVolumeIfMuted()
         sbController.reset()
+        resetStallWatchdog()
+        playbackCandidates = emptyList()
+        candidateIndex = 0
+        urlRefreshedForCurrentVideo = false
+        activeSubtitleUrl = null
+        activeSubtitleLang = null
+        activeSubtitleExt = null
         loadedMediaVid = null
         activePreferredHeight = null
         activeSubtitleTrack = null
@@ -898,6 +966,28 @@ class PlayerController(
                     val buf = ctrl.bufferedPosition.coerceAtLeast(0L)
                     val nextProg = PlaybackProgress(pos, dur, buf)
                     if (nextProg != _progress.value) _progress.value = nextProg
+
+                    // 15s buffering stall watchdog: auto-advance to backup stream or fail visibly.
+                    if (ctrl.playWhenReady && ctrl.playbackState == Player.STATE_BUFFERING && _state.value.error == null) {
+                        if (pos == lastBufferingCheckPos) {
+                            bufferingStallTicks++
+                            if (bufferingStallTicks >= BUFFERING_STALL_TICKS) {
+                                resetStallWatchdog()
+                                if (!tryNextCandidate(pos)) {
+                                    _state.value = _state.value.copy(
+                                        isBuffering = false,
+                                        loadingStage = null,
+                                        error = "Stream stalled while buffering. Tap Retry to try again."
+                                    )
+                                }
+                            }
+                        } else {
+                            lastBufferingCheckPos = pos
+                            bufferingStallTicks = 0
+                        }
+                    } else if (bufferingStallTicks != 0 || lastBufferingCheckPos != -1L) {
+                        resetStallWatchdog()
+                    }
 
                     if (ctrl.isPlaying) {
                         val settings = settingsStore.current()
@@ -977,6 +1067,9 @@ class PlayerController(
     }
 
     companion object {
+        private const val CONNECT_TIMEOUT_MS = 10_000L
+        private const val BUFFERING_STALL_TICKS = 75 // 75 * 200ms = 15s
+
         fun audioTrackKey(track: StreamTrack): String {
             val base = track.audioTrackId ?: track.audioLanguageTag ?: track.audioTrackName ?: track.itag.toString()
             return "$base:${if (track.isAutoDubbed) "dub" else "orig"}"
@@ -986,5 +1079,216 @@ class PlayerController(
             track.audioTrackName?.takeIf { it.isNotBlank() }
                 ?: track.audioLanguageTag?.takeIf { it.isNotBlank() }
                 ?: "Track ${track.itag}"
+
+        internal fun normalizeStreamMime(rawMime: String?, fallback: String): String {
+            val m = rawMime?.lowercase()?.substringBefore(';')?.trim().orEmpty()
+            return when {
+                m == "video/mp4" || m == "video/webm" || m == "audio/mp4" || m == "audio/webm" -> m
+                m == "audio/m4a" || m == "audio/x-m4a" -> MimeTypes.AUDIO_MP4
+                m == MimeTypes.APPLICATION_M3U8 || m == "application/x-mpegurl" -> MimeTypes.APPLICATION_M3U8
+                m == MimeTypes.APPLICATION_MPD -> MimeTypes.APPLICATION_MPD
+                else -> fallback
+            }
+        }
+
+        private fun streamCodecRank(codec: String, preferred: String): Int {
+            val c = codec.lowercase()
+            val p = preferred.uppercase()
+            return when {
+                p == "AV1" && c.startsWith("av01") -> 4
+                p == "VP9" && (c.startsWith("vp9") || c.startsWith("vp09")) -> 4
+                p == "H264" && c.startsWith("avc1") -> 4
+                c.startsWith("avc1") -> 3
+                c.startsWith("vp9") || c.startsWith("vp09") -> 2
+                c.startsWith("av01") -> 1
+                else -> 0
+            }
+        }
+
+        internal fun buildPlaybackCandidates(
+            info: ExtractedStreamInfo,
+            audioOnly: Boolean,
+            maxHeight: Int,
+            preferredCodec: String,
+            activeAudioTrack: StreamTrack?,
+            defaultAudio: StreamTrack? = null
+        ): List<PlaybackCandidate> {
+            val out = mutableListOf<PlaybackCandidate>()
+            val seen = mutableSetOf<Triple<String, String?, String?>>()
+            fun addUnique(c: PlaybackCandidate) {
+                if (c.uri.isBlank()) return
+                val key = Triple(c.uri, c.audioOverlayUrl, c.mimeType)
+                if (seen.add(key)) out += c
+            }
+
+            val bestAudio = defaultAudio?.takeIf { it.url.isNotBlank() }
+                ?: info.audioStreams.filter { it.url.isNotBlank() && !it.isAutoDubbed }
+                    .ifEmpty { info.audioStreams.filter { it.url.isNotBlank() } }
+                    .sortedWith(compareByDescending<StreamTrack> { it.isMp4MuxCompatible }.thenByDescending { it.bitrate })
+                    .firstOrNull()
+
+            if (audioOnly) {
+                val primary = activeAudioTrack?.takeIf { it.url.isNotBlank() } ?: bestAudio
+                if (primary != null) {
+                    val suffix = activeAudioTrack?.let { " • ${audioTrackLabel(it)}" }.orEmpty()
+                    addUnique(
+                        PlaybackCandidate(
+                            uri = primary.url,
+                            mimeType = normalizeStreamMime(primary.mimeType, MimeTypes.AUDIO_MP4),
+                            qualityLabel = "Audio ${primary.bitrate / 1000}k$suffix"
+                        )
+                    )
+                }
+                if (!info.hlsUrl.isNullOrBlank()) {
+                    addUnique(
+                        PlaybackCandidate(
+                            uri = info.hlsUrl!!,
+                            mimeType = MimeTypes.APPLICATION_M3U8,
+                            qualityLabel = "Audio HLS",
+                            preferredAudioLanguage = activeAudioTrack?.audioLanguageTag
+                        )
+                    )
+                }
+                return out
+            }
+
+            val cap = if (maxHeight <= 0) Int.MAX_VALUE else maxHeight
+            val sortedVideoOnly = info.videoOnlyStreams
+                .filter { it.url.isNotBlank() && it.height in 1..cap }
+                .sortedWith(
+                    compareByDescending<StreamTrack> { it.height }
+                        .thenByDescending { streamCodecRank(it.codec, preferredCodec) }
+                        .thenByDescending { it.fps }
+                )
+            val bestVideoOnly = sortedVideoOnly.firstOrNull()
+            val safeH264VideoOnly = info.videoOnlyStreams
+                .filter { it.url.isNotBlank() && it.codec.startsWith("avc1", true) && it.height in 1..minOf(cap, 720) }
+                .sortedWith(compareByDescending<StreamTrack> { it.height }.thenByDescending { it.fps })
+                .firstOrNull()
+            val bestMuxed = info.muxedVideoStreams
+                .filter { it.url.isNotBlank() && it.height in 1..cap }
+                .maxByOrNull { it.height }
+                ?: info.muxedVideoStreams.filter { it.url.isNotBlank() }.minByOrNull { it.height }
+            val safeMuxed = info.muxedVideoStreams
+                .filter { it.url.isNotBlank() && it.height in 1..480 }
+                .maxByOrNull { it.height }
+
+            if (activeAudioTrack != null && activeAudioTrack.url.isNotBlank()) {
+                val trackLabel = audioTrackLabel(activeAudioTrack)
+                if (bestVideoOnly != null) {
+                    addUnique(
+                        PlaybackCandidate(
+                            uri = bestVideoOnly.url,
+                            mimeType = normalizeStreamMime(bestVideoOnly.mimeType, MimeTypes.VIDEO_MP4),
+                            qualityLabel = "${bestVideoOnly.height}p • $trackLabel",
+                            audioOverlayUrl = activeAudioTrack.url,
+                            audioOverlayMime = normalizeStreamMime(activeAudioTrack.mimeType, MimeTypes.AUDIO_MP4),
+                            preferredAudioLanguage = activeAudioTrack.audioLanguageTag
+                        )
+                    )
+                }
+                if (!info.hlsUrl.isNullOrBlank()) {
+                    val lbl = if (info.isLive) "LIVE HLS • $trackLabel" else "HLS • $trackLabel"
+                    addUnique(
+                        PlaybackCandidate(
+                            uri = info.hlsUrl!!,
+                            mimeType = MimeTypes.APPLICATION_M3U8,
+                            qualityLabel = lbl,
+                            preferredAudioLanguage = activeAudioTrack.audioLanguageTag
+                        )
+                    )
+                }
+                if (safeH264VideoOnly != null) {
+                    addUnique(
+                        PlaybackCandidate(
+                            uri = safeH264VideoOnly.url,
+                            mimeType = normalizeStreamMime(safeH264VideoOnly.mimeType, MimeTypes.VIDEO_MP4),
+                            qualityLabel = "${safeH264VideoOnly.height}p H.264 • $trackLabel",
+                            audioOverlayUrl = activeAudioTrack.url,
+                            audioOverlayMime = normalizeStreamMime(activeAudioTrack.mimeType, MimeTypes.AUDIO_MP4),
+                            preferredAudioLanguage = activeAudioTrack.audioLanguageTag
+                        )
+                    )
+                }
+                if (bestMuxed != null) {
+                    addUnique(
+                        PlaybackCandidate(
+                            uri = bestMuxed.url,
+                            mimeType = normalizeStreamMime(bestMuxed.mimeType, MimeTypes.VIDEO_MP4),
+                            qualityLabel = "${bestMuxed.height}p"
+                        )
+                    )
+                }
+                return out
+            }
+
+            // Default path: prefer HLS first (adaptive bitrate + native multi-language audio,
+            // zero MergingMediaSource cross-container risk, works even if audioStreams is empty).
+            if (!info.hlsUrl.isNullOrBlank()) {
+                val hlsLabel = when {
+                    info.isLive -> "LIVE HLS"
+                    maxHeight > 0 -> "Auto ≤${maxHeight}p"
+                    else -> "Auto HLS"
+                }
+                addUnique(
+                    PlaybackCandidate(
+                        uri = info.hlsUrl!!,
+                        mimeType = MimeTypes.APPLICATION_M3U8,
+                        qualityLabel = hlsLabel
+                    )
+                )
+            }
+            if (bestVideoOnly != null && bestAudio != null) {
+                addUnique(
+                    PlaybackCandidate(
+                        uri = bestVideoOnly.url,
+                        mimeType = normalizeStreamMime(bestVideoOnly.mimeType, MimeTypes.VIDEO_MP4),
+                        qualityLabel = "${bestVideoOnly.height}p",
+                        audioOverlayUrl = bestAudio.url,
+                        audioOverlayMime = normalizeStreamMime(bestAudio.mimeType, MimeTypes.AUDIO_MP4)
+                    )
+                )
+            }
+            if (bestMuxed != null) {
+                addUnique(
+                    PlaybackCandidate(
+                        uri = bestMuxed.url,
+                        mimeType = normalizeStreamMime(bestMuxed.mimeType, MimeTypes.VIDEO_MP4),
+                        qualityLabel = "${bestMuxed.height}p"
+                    )
+                )
+            }
+            if (!info.dashMpdUrl.isNullOrBlank()) {
+                val dashLabel = if (maxHeight > 0) "DASH ≤${maxHeight}p" else "Auto DASH"
+                addUnique(
+                    PlaybackCandidate(
+                        uri = info.dashMpdUrl!!,
+                        mimeType = MimeTypes.APPLICATION_MPD,
+                        qualityLabel = dashLabel
+                    )
+                )
+            }
+            if (safeH264VideoOnly != null && bestAudio != null) {
+                addUnique(
+                    PlaybackCandidate(
+                        uri = safeH264VideoOnly.url,
+                        mimeType = normalizeStreamMime(safeH264VideoOnly.mimeType, MimeTypes.VIDEO_MP4),
+                        qualityLabel = "${safeH264VideoOnly.height}p H.264",
+                        audioOverlayUrl = bestAudio.url,
+                        audioOverlayMime = normalizeStreamMime(bestAudio.mimeType, MimeTypes.AUDIO_MP4)
+                    )
+                )
+            }
+            if (safeMuxed != null) {
+                addUnique(
+                    PlaybackCandidate(
+                        uri = safeMuxed.url,
+                        mimeType = normalizeStreamMime(safeMuxed.mimeType, MimeTypes.VIDEO_MP4),
+                        qualityLabel = "${safeMuxed.height}p"
+                    )
+                )
+            }
+            return out
+        }
     }
 }

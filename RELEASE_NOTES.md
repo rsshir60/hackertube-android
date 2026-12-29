@@ -1,5 +1,29 @@
 # Release Notes
 
+## v1.1.1
+
+Critical playback reliability patch (`org.hackertube.android`, `versionCode = 3`, `versionName = "1.1.1"`) fixing endless buffering on Android 12+ devices.
+
+### Fixes
+
+- **Reactive `PlayerView` Binding**: Exposed `playerFlow` from `PlayerController` and bound `PlayerView.player` inside `AndroidView` `update` so video surfaces attach reliably even when `MediaController` connects after first composition.
+- **Multi-Tier Stream Fallback & Stall Watchdog**: Replaced single-path playback with a deduplicated fallback chain (`HLS` → `MergingMediaSource` → progressive `muxed` → `DASH` → safe `H.264` fallback), automatic HTTP `403` URL refresh, a `10s` service-connection timeout, and a `15s` buffering stall watchdog so streams never spin indefinitely.
+- **Multi-Language Audio Parsing (R8 / `protobuf-javalite`)**: Added `-keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite { <fields>; }` to `core/extractor/consumer-rules.pro` to protect `Xtags` and YouTube protobuf fields under R8 shrinking.
+- **`MediaSession` IPC & Clean CDN Headers**: Implemented `onAddMediaItems` / `onSetMediaItems` URI restoration in `HackerTubePlaybackService`, normalized stream MIME types, and stripped `Cookie`/`Referer`/`Origin` headers on `googlevideo.com` CDN hops (keeping YouTube headers scoped strictly to `youtube.com` / `youtu.be`).
+- **Clear Loading & Error Feedback**: Added `loadingStage` status text under the buffering indicator, hid the spinner when an error occurs, and guarded `WatchViewModel.openVideo` against uncaught playback errors.
+
+### Verification
+
+```bash
+sha256sum -c SHA256SUMS.txt
+```
+
+```powershell
+Get-FileHash .\app-release.apk -Algorithm SHA256
+```
+
+---
+
 ## v1.1.0
 
 Stability, performance, offline resilience, and player polish release (`org.hackertube.android`, `versionCode = 2`, `versionName = "1.1.0"`).

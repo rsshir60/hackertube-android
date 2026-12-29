@@ -2,6 +2,7 @@ package org.hackertube.android.ui.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -447,24 +448,30 @@ class WatchViewModel(
 
             // Queue playlist context if opened from a HackerTube playlist.
             if (autoPlay && playerController.state.value.currentVid != vid) {
-                if (!playlistSlug.isNullOrBlank()) {
-                    val plDetail = catalogRepo.getPlaylistDetail(playlistSlug)
-                    val items = plDetail?.second?.map {
-                        ActiveQueueItem(
-                            it.video.vid,
-                            it.video.title,
-                            it.video.channel,
-                            thumbnailUrlFor(it.video.vid, s.thumbnailSource)
-                        )
-                    }.orEmpty()
-                    val idx = items.indexOfFirst { it.vid == vid }.coerceAtLeast(0)
-                    if (items.isNotEmpty()) {
-                        playerController.playQueue(items, idx)
+                try {
+                    if (!playlistSlug.isNullOrBlank()) {
+                        val plDetail = catalogRepo.getPlaylistDetail(playlistSlug)
+                        val items = plDetail?.second?.map {
+                            ActiveQueueItem(
+                                it.video.vid,
+                                it.video.title,
+                                it.video.channel,
+                                thumbnailUrlFor(it.video.vid, s.thumbnailSource)
+                            )
+                        }.orEmpty()
+                        val idx = items.indexOfFirst { it.vid == vid }.coerceAtLeast(0)
+                        if (items.isNotEmpty()) {
+                            playerController.playQueue(items, idx)
+                        } else {
+                            playerController.loadAndPlay(vid, title, channel, displayThumb)
+                        }
                     } else {
                         playerController.loadAndPlay(vid, title, channel, displayThumb)
                     }
-                } else {
-                    playerController.loadAndPlay(vid, title, channel, displayThumb)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    playerController.reportPlaybackError(e.message ?: "Failed to start playback")
                 }
             }
 

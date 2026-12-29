@@ -63,3 +63,9 @@ internal fun isYouTubeHost(host: String): Boolean {
         h == "youtu.be" || h.endsWith(".youtu.be") ||
         h == "googlevideo.com" || h.endsWith(".googlevideo.com")
 }
+
+internal fun isYouTubeWebHost(host: String): Boolean {
+    val h = host.lowercase(Locale.ROOT)
+    return h == "youtube.com" || h.endsWith(".youtube.com") ||
+        h == "youtu.be" || h.endsWith(".youtu.be")
+}

@@ -1,6 +1,7 @@
 package org.hackertube.android
 
 import androidx.annotation.OptIn
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import org.hackertube.android.player.PlayerController
 import org.hackertube.android.util.MAX_PIP_ASPECT_RATIO
@@ -12,7 +13,9 @@ import org.hackertube.android.util.formatDuration
 import org.hackertube.android.util.formatDurationMs
 import org.hackertube.android.util.formatEta
 import org.hackertube.android.util.isYouTubeHost
+import org.hackertube.android.util.isYouTubeWebHost
 import org.hackertube.android.util.sanitizeFileName
+import org.hackertube.extractor.ExtractedStreamInfo
 import org.hackertube.extractor.StreamDelivery
 import org.hackertube.extractor.StreamTrack
 import org.junit.Assert.assertEquals
@@ -123,5 +126,69 @@ class AppLogicTest {
         assertEquals("251:orig", PlayerController.audioTrackKey(minimal))
         assertEquals("English", PlayerController.audioTrackLabel(original))
         assertEquals("Track 251", PlayerController.audioTrackLabel(minimal))
+    }
+
+    @Test
+    fun isYouTubeWebHostExcludesGoogleVideoCdn() {
+        assertTrue(isYouTubeWebHost("youtube.com"))
+        assertTrue(isYouTubeWebHost("www.youtube.com"))
+        assertTrue(isYouTubeWebHost("youtu.be"))
+        assertFalse(isYouTubeWebHost("rr1.googlevideo.com"))
+        assertFalse(isYouTubeWebHost("evil-youtube.com"))
+    }
+
+    @Test
+    fun buildPlaybackCandidatesBuildsSafeFallbackChain() {
+        val vo1080 = StreamTrack(
+            url = "https://rr1.googlevideo.com/v1080", formatName = "MPEG_4", mimeType = "video/mp4",
+            resolution = "1080p", height = 1080, fps = 30, bitrate = 2_000_000, codec = "avc1.640028",
+            isVideoOnly = true, isAudioOnly = false, contentLength = 100L, itag = 137, delivery = StreamDelivery.PROGRESSIVE
+        )
+        val vo720 = vo1080.copy(url = "https://rr1.googlevideo.com/v720", resolution = "720p", height = 720, itag = 136)
+        val mux360 = vo1080.copy(url = "https://rr1.googlevideo.com/m360", resolution = "360p", height = 360, isVideoOnly = false, itag = 18)
+        val auEn = StreamTrack(
+            url = "https://rr1.googlevideo.com/a_en", formatName = "M4A", mimeType = "audio/mp4",
+            resolution = "", height = 0, fps = 0, bitrate = 128_000, codec = "mp4a.40.2",
+            isVideoOnly = false, isAudioOnly = true, contentLength = 50L, itag = 140, delivery = StreamDelivery.PROGRESSIVE,
+            audioTrackName = "English", audioLanguageTag = "en"
+        )
+        val auFr = auEn.copy(url = "https://rr1.googlevideo.com/a_fr", itag = 141, audioTrackName = "French", audioLanguageTag = "fr", isAutoDubbed = true)
+        val info = ExtractedStreamInfo(
+            videoId = "jbkSRLYSojo", title = "Test", uploader = "Chan", uploaderUrl = "", uploaderAvatarUrl = null,
+            viewCount = 10, likeCount = 1, durationSeconds = 120, uploadDate = null, description = "", thumbnailUrl = "",
+            muxedVideoStreams = listOf(mux360), videoOnlyStreams = listOf(vo1080, vo720), audioStreams = listOf(auEn, auFr),
+            dashMpdUrl = "https://rr1.googlevideo.com/dash.mpd", hlsUrl = "https://rr1.googlevideo.com/master.m3u8",
+            subtitles = emptyList(), chapters = emptyList(), relatedItems = emptyList(),
+            isLive = false, ageLimit = 0, category = "Science", extractedAtMs = 1_000L
+        )
+
+        // Default mode: HLS first -> MergingMediaSource -> muxed -> DASH -> safe 720p H.264 -> deduped.
+        val normal = PlayerController.buildPlaybackCandidates(info, false, 1080, "AUTO", null, auEn)
+        assertEquals(MimeTypes.APPLICATION_M3U8, normal[0].mimeType)
+        assertEquals("https://rr1.googlevideo.com/v1080", normal[1].uri)
+        assertEquals("https://rr1.googlevideo.com/a_en", normal[1].audioOverlayUrl)
+        assertEquals("https://rr1.googlevideo.com/m360", normal[2].uri)
+        assertEquals(MimeTypes.APPLICATION_MPD, normal[3].mimeType)
+        assertEquals("https://rr1.googlevideo.com/v720", normal[4].uri)
+        assertEquals(normal.size, normal.map { Triple(it.uri, it.audioOverlayUrl, it.mimeType) }.toSet().size)
+
+        // Broken audio extraction (audioStreams empty, fNk_zzaMoSs style): still plays HLS!
+        val noAudio = info.copy(audioStreams = emptyList(), muxedVideoStreams = emptyList(), dashMpdUrl = null)
+        val noAudioCands = PlayerController.buildPlaybackCandidates(noAudio, false, 1080, "AUTO", null, null)
+        assertEquals(1, noAudioCands.size)
+        assertEquals(MimeTypes.APPLICATION_M3U8, noAudioCands[0].mimeType)
+
+        // Explicit audio language track: MergingMediaSource first -> HLS with preferredAudioLanguage.
+        val explicit = PlayerController.buildPlaybackCandidates(info, false, 1080, "AUTO", auFr, auEn)
+        assertEquals("https://rr1.googlevideo.com/v1080", explicit[0].uri)
+        assertEquals("https://rr1.googlevideo.com/a_fr", explicit[0].audioOverlayUrl)
+        assertEquals("fr", explicit[0].preferredAudioLanguage)
+        assertEquals(MimeTypes.APPLICATION_M3U8, explicit[1].mimeType)
+        assertEquals("fr", explicit[1].preferredAudioLanguage)
+
+        // Audio-only: direct audio -> HLS fallback.
+        val audioOnly = PlayerController.buildPlaybackCandidates(info, true, 1080, "AUTO", null, auEn)
+        assertEquals("https://rr1.googlevideo.com/a_en", audioOnly[0].uri)
+        assertEquals(MimeTypes.APPLICATION_M3U8, audioOnly[1].mimeType)
     }
 }

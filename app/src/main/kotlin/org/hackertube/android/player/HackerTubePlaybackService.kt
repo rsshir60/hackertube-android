@@ -32,7 +32,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import org.hackertube.android.MainActivity
-import org.hackertube.android.util.isYouTubeHost
+import org.hackertube.android.util.isYouTubeWebHost
 import org.hackertube.extractor.OkHttpDownloader
 import org.hackertube.extractor.YouTubeCookieJar
 import org.koin.android.ext.android.inject
@@ -63,6 +63,40 @@ class HackerTubePlaybackService : MediaSessionService() {
                 .build()
         }
 
+        override fun onAddMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: MutableList<MediaItem>
+        ): ListenableFuture<MutableList<MediaItem>> {
+            val resolved = mediaItems.map { item ->
+                if (item.localConfiguration != null) item
+                else {
+                    val uri = item.requestMetadata.mediaUri
+                    if (uri != null) item.buildUpon().setUri(uri).build() else item
+                }
+            }.toMutableList()
+            return Futures.immediateFuture(resolved)
+        }
+
+        override fun onSetMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: MutableList<MediaItem>,
+            startIndex: Int,
+            startPositionMs: Long
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val resolved = mediaItems.map { item ->
+                if (item.localConfiguration != null) item
+                else {
+                    val uri = item.requestMetadata.mediaUri
+                    if (uri != null) item.buildUpon().setUri(uri).build() else item
+                }
+            }
+            return Futures.immediateFuture(
+                MediaSession.MediaItemsWithStartPosition(resolved, startIndex, startPositionMs)
+            )
+        }
+
         override fun onCustomCommand(
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
@@ -82,14 +116,14 @@ class HackerTubePlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
-        // Resolve YouTube/googlevideo cookies dynamically per network hop (including redirects)
-        // using strict domain boundaries so cookies never leak to spoofed or third-party hosts.
+        // Send YouTube Cookie/Referer/Origin only on youtube.com/youtu.be; strip them from
+        // googlevideo.com CDN and all third-party hops so streams only carry User-Agent.
         val playbackClient = httpClient.newBuilder()
             .addNetworkInterceptor { chain ->
                 val req = chain.request()
                 val host = req.url.host.lowercase()
                 val builder = req.newBuilder()
-                if (isYouTubeHost(host)) {
+                if (isYouTubeWebHost(host)) {
                     builder.header("Referer", "https://www.youtube.com/")
                     builder.header("Origin", "https://www.youtube.com")
                     val cookie = cookieJar.buildHeader(req.header("Cookie"))
@@ -128,6 +162,7 @@ class HackerTubePlaybackService : MediaSessionService() {
                 if (audioUrl.isNullOrBlank()) return videoSource
                 val audioMime = extras.getString(EXTRA_AUDIO_MIME)
                 val audioItem = MediaItem.Builder()
+                    .setMediaId("${mediaItem.mediaId}_audio")
                     .setUri(audioUrl)
                     .apply { if (!audioMime.isNullOrBlank()) setMimeType(audioMime) }
                     .build()

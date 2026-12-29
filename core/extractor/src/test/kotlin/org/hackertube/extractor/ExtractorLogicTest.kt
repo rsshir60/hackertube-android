@@ -227,4 +227,39 @@ class ExtractorLogicTest {
             provider.clear()
         }
     }
+
+    @Test
+    fun xtagsProtobufIsInitializedAndCodecPrefersH264ThenVp9ThenAv1() {
+        val xtagsClass = Class.forName("org.schabi.newpipe.extractor.services.youtube.protos.video.Xtags\$XTags")
+        val defaultInstance = xtagsClass.getMethod("getDefaultInstance").invoke(null)
+        val initialized = xtagsClass.getMethod("isInitialized").invoke(defaultInstance) as Boolean
+        assertTrue(initialized)
+
+        val audio = StreamTrack(
+            url = "https://example/a.m4a", formatName = "M4A", mimeType = "audio/mp4",
+            resolution = "", height = 0, fps = 0, bitrate = 128_000, codec = "mp4a.40.2",
+            isVideoOnly = false, isAudioOnly = true, contentLength = 1_000_000, itag = 140,
+            delivery = StreamDelivery.PROGRESSIVE
+        )
+        val av1 = audio.copy(
+            url = "https://example/v-av1.mp4", formatName = "MPEG_4", mimeType = "video/mp4",
+            resolution = "1080p", height = 1080, fps = 30, bitrate = 1_800_000, codec = "av01.0.08M.08",
+            isVideoOnly = true, isAudioOnly = false, itag = 399
+        )
+        val vp9 = av1.copy(url = "https://example/v-vp9.webm", formatName = "WEBM", mimeType = "video/webm", codec = "vp9", itag = 248)
+        val h264 = av1.copy(url = "https://example/v-h264.mp4", codec = "avc1.640028", itag = 137)
+
+        val base = ExtractedStreamInfo(
+            videoId = "jbkSRLYSojo", title = "Test", uploader = "BBC", uploaderUrl = "", uploaderAvatarUrl = null,
+            viewCount = 100, likeCount = 10, durationSeconds = 100, uploadDate = "2020-01-01",
+            description = "", thumbnailUrl = "", muxedVideoStreams = emptyList(),
+            videoOnlyStreams = listOf(av1, vp9, h264), audioStreams = listOf(audio),
+            dashMpdUrl = null, hlsUrl = null, subtitles = emptyList(), chapters = emptyList(),
+            relatedItems = emptyList(), isLive = false, ageLimit = 0, category = "", extractedAtMs = System.currentTimeMillis()
+        )
+        assertEquals(137, extractor.selectBestMuxedOrAdaptiveVideo(base, 1080, "AUTO").first?.itag)
+        val noH264 = base.copy(videoOnlyStreams = listOf(av1, vp9))
+        assertEquals(248, extractor.selectBestMuxedOrAdaptiveVideo(noH264, 1080, "AUTO").first?.itag)
+        assertEquals(399, extractor.selectBestMuxedOrAdaptiveVideo(base, 1080, "AV1").first?.itag)
+    }
 }

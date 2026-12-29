@@ -129,6 +129,7 @@ fun WatchScreen(
     val settings by vm.settings.collectAsState()
     val completedDl by vm.completedDownload.collectAsState()
     val playerController: PlayerController = koinInject()
+    val connectedPlayer by playerController.playerFlow.collectAsState()
     val playerPrefs = remember(ctx) { ctx.getSharedPreferences("player_prefs", Context.MODE_PRIVATE) }
 
     var showControls by remember { mutableStateOf(true) }
@@ -282,14 +283,14 @@ fun WatchScreen(
                             } else {
                                 AspectRatioFrameLayout.RESIZE_MODE_FIT
                             }
-                            player = playerController.playerOrNull
+                            player = connectedPlayer
                             subtitleView?.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleSizeSp)
                             keepScreenOn = playerState.isPlaying
                         }
                     },
                     update = { pv ->
-                        if (pv.player !== playerController.playerOrNull) {
-                            pv.player = playerController.playerOrNull
+                        if (pv.player !== connectedPlayer) {
+                            pv.player = connectedPlayer
                         }
                         val desiredResize = if (zoomVideo && isFullscreen) {
                             AspectRatioFrameLayout.RESIZE_MODE_ZOOM
@@ -316,11 +317,28 @@ fun WatchScreen(
                 }
             }
 
-            if (playerState.isBuffering && !isInPipMode) {
-                CircularProgressIndicator(
-                    color = colors.accent,
-                    modifier = Modifier.align(Alignment.Center).size(38.dp)
-                )
+            if (playerState.isBuffering && playerState.error == null && !isInPipMode) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    CircularProgressIndicator(
+                        color = colors.accent,
+                        modifier = Modifier.size(38.dp)
+                    )
+                    playerState.loadingStage?.takeIf { it.isNotBlank() }?.let { stage ->
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            stage,
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color(0x99000000))
+                                .padding(horizontal = 10.dp, vertical = 3.dp)
+                        )
+                    }
+                }
             }
 
             if (gestureHud != null && !isInPipMode) {
