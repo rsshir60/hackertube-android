@@ -1,159 +1,168 @@
-# HackerTube for Android
+<div align="center">
 
-[![Android CI](https://github.com/rsshir60/hackertube-android/actions/workflows/android-ci.yml/badge.svg)](https://github.com/rsshir60/hackertube-android/actions/workflows/android-ci.yml)
-[![License: GPL v3+](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
-[![Android 12+](https://img.shields.io/badge/Android-12%2B%20(API%2031)-3DDC84?logo=android&logoColor=white)](app/build.gradle.kts)
-[![APK Size](https://img.shields.io/badge/APK%20Size-%3C%2017%20MB-success)](#compact-offline-first-design)
-[![Kotlin](https://img.shields.io/badge/Kotlin-2.5.0-7F52FF?logo=kotlin&logoColor=white)](gradle/libs.versions.toml)
+<img src="docs/assets/banner.svg" alt="HackerTube for Android" width="100%" />
 
-The YouTube videos that Hacker News keeps telling each other to watch — packaged as a native, ad-free, offline-first Android 12+ client powered by **NewPipeExtractor**, **Media3 ExoPlayer**, **SponsorBlock**, and a complete bundled catalog from [hackertube.org](https://hackertube.org).
+<p>
+  <a href="https://github.com/rsshir60/hackertube-android/actions/workflows/android-ci.yml"><img src="https://github.com/rsshir60/hackertube-android/actions/workflows/android-ci.yml/badge.svg" alt="Android CI" /></a>
+  <a href="https://github.com/rsshir60/hackertube-android/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/release-v1.1.0-FF6600?style=flat" alt="Release v1.1.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-3EA6FF?style=flat" alt="License GPL-3.0-or-later" /></a>
+  <a href="app/build.gradle.kts"><img src="https://img.shields.io/badge/Android-12%2B%20(API%2031)-1A1A1A?style=flat&logo=android&logoColor=00D400" alt="Android 12+" /></a>
+  <a href="#under-17-mb--how-it-fits"><img src="https://img.shields.io/badge/APK-15.08%20MiB-00D400?style=flat" alt="APK 15.08 MiB" /></a>
+  <a href="gradle/libs.versions.toml"><img src="https://img.shields.io/badge/Kotlin-2.5.0-7F52FF?style=flat" alt="Kotlin 2.5.0" /></a>
+</p>
 
-## Features
+<p>
+  <strong>The YouTube talks, lectures, and documentaries Hacker News recommends most — shipped as a native, ad-free, offline-first Android 12+ client.</strong><br/>
+  No account, no recommendation feed, no tracking SDKs, no FFmpeg bloat.
+</p>
 
-- **Complete Bundled Archive (Offline-First)**: Ships **6,454 videos**, **39,834 Hacker News comments**, **16 areas**, **150 categories**, and **27 curated playlists** from the 2007–2026 Hacker News archive — browseable and full-text searchable immediately with zero account or server login.
-- **Native Ad-Free Playback**: Extracts streams directly on-device with `NewPipeExtractor` (`def4573680`) and plays DASH/HLS/progressive streams in **Media3 ExoPlayer (`1.11.2`)**.
-- **Background Playback & PiP**: Foreground `MediaSessionService` supports background audio playback, media controls, and Picture-in-Picture.
-- **SponsorBlock, DeArrow & Return YouTube Dislike**:
-  - Automatic SponsorBlock handling (`skip`, `mute`, `poi`, `chapter`) via SHA-256 4-hex-char hash prefixes.
-  - Optional DeArrow non-clickbait titles and thumbnail timestamps via hash-prefix lookups.
-  - Return YouTube Dislike vote/rating estimates.
-- **Offline Downloads Without FFmpeg**: WorkManager-scheduled downloads combine separate MP4 video and M4A audio streams using Android's native `MediaExtractor` and `MediaMuxer` (zero re-encoding, zero FFmpeg APK bloat).
-- **Live Catalog Sync & Backups**: Pull updated archives from `hackertube.org/download/hackertube-data.zip` or import local zip backups, with full backup/restore for local state.
-- **Deep Link Support**: Handles `hackertube.org/watch/*`, `youtu.be/*`, `youtube.com/watch`, `m.youtube.com/watch`, and `youtube.com/shorts/*`.
-- **Android 12+ Native Stack**: Jetpack Compose (`2026.12.00` BOM), Material 3 (`1.5.0`), splash screen API, edge-to-edge layout, HTTPS-only networking (`usesCleartextTraffic="false"`), and no tracking/analytics SDKs.
+<p>
+  <a href="#highlights">Highlights</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#under-17-mb--how-it-fits">APK Budget</a> ·
+  <a href="#quick-install">Install</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="#ci--signing">CI &amp; Signing</a> ·
+  <a href="#tech-stack">Tech Stack</a> ·
+  <a href="#license">License</a>
+</p>
+
+</div>
+
+---
+
+## Highlights
+
+| Area | Implementation |
+| --- | --- |
+| **Offline catalog** | Bundles `6,454` videos, `39,834` HN comments, `16` areas, `150` categories, and `27` curated playlists from the 2007–2026 [hackertube.org](https://hackertube.org) archive inside an `8.28 MB` XZ seed streamed into Room `2.8.5` + FTS4 on first launch. |
+| **Direct playback** | On-device stream extraction via `NewPipeExtractor def4573680` and playback in Media3 ExoPlayer `1.11.2` (DASH, HLS, progressive), foreground `MediaSessionService`, MediaSession prev/next/seek controls, and dynamic-aspect PiP. |
+| **Audio &amp; subtitles** | Live audio-language switching (original vs dubbed tracks) via `MergingMediaSource` and `preferredAudioLanguage`, persisted subtitle scale presets (`Small` / `Medium` / `Large`), fullscreen-safe sheets, scrub timestamp + chapter pill, and pinch-to-zoom (`Fit` / `Crop`). |
+| **Community APIs** | SponsorBlock (`skip`, `mute`, `poi`, `chapter`), DeArrow titles/thumbnails, and Return YouTube Dislike. SponsorBlock and DeArrow send only a 4-hex-char SHA-256 video ID prefix, with `Retry-After` backoff, `60s` 429 cooldown, bounded LRU cache, and persistent Room TTL caches. |
+| **FFmpeg-free downloads** | WorkManager queue with duplicate guard, notification `Cancel` action, EMA-smoothed ETA, capped exponential backoff retry, and native `MediaExtractor` + `MediaMuxer` stream-copy remuxing of MP4 video and M4A audio tracks. |
+| **Reliability &amp; layout** | Non-destructive Room `MIGRATION_1_2`, isolated 200ms `PlaybackProgress` `StateFlow`, `WindowWidthSizeClass.Expanded` two-column watch screen, tap-to-load comment replies, DataStore corruption recovery, `UncaughtExceptionHandler` writing `last_crash.txt`, backup `v2` (retains `v1` + web `localStorage` import), and `usesCleartextTraffic="false"`. |
+
+Deep links open directly in the player for `hackertube.org/watch/*`, `youtu.be/*`, `youtube.com/watch`, `m.youtube.com/watch`, and `/shorts/` / `/live/` routes.
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    subgraph UI["app (org.hackertube.android)"]
-        Screens["Compose Screens & ViewModels"]
-        Player["Media3 PlaybackService & PiP"]
-        Downloads["WorkManager & Media3StreamMuxer"]
-        Seed["assets/hackertube_seed.ndjson.xz (8.28 MB)"]
-    end
+<img src="docs/assets/architecture.svg" alt="HackerTube 4-module architecture diagram" width="100%" />
 
-    subgraph Data["core:data"]
-        Room["Room + FTS4 Database"]
-        Importer["SeedImporter (XZ / ZIP O(1) stream)"]
-        Api["HackerTubeApiClient (hackertube.org)"]
-        Store["DataStore Settings & BackupManager"]
-    end
-
-    subgraph Extractor["core:extractor"]
-        NPE["NewPipeExtractor (def4573680)"]
-        OkHttpDL["OkHttpDownloader"]
-    end
-
-    subgraph Companion["core:sponsorblock"]
-        SB["SponsorBlockClient (SHA-256 prefix)"]
-        DA["DeArrowClient (SHA-256 prefix)"]
-        RYD["ReturnYouTubeDislikeClient"]
-    end
-
-    Screens --> Room
-    Screens --> Store
-    Screens --> Player
-    Screens --> Downloads
-    Screens --> SB
-    Screens --> DA
-    Screens --> RYD
-    Player --> NPE
-    Downloads --> NPE
-    Seed --> Importer
-    Api --> Importer
-    Importer --> Room
-    NPE --> OkHttpDL
-```
-
-### Module Breakdown
-
-| Module | Purpose |
+| Module | Responsibility |
 | --- | --- |
-| `:app` | Jetpack Compose UI, Koin DI, `HackerTubePlaybackService`, PiP, `DownloadWorker`, native `Media3StreamMuxer`, and bundled XZ seed asset. |
-| `:core:data` | Room entities/DAOs + FTS4 search, `SeedImporter`, `HackerTubeApiClient`, `SettingsStore` (DataStore), and `BackupManager`. |
-| `:core:extractor` | `NewPipeVideoExtractor` and `OkHttpDownloader` wrapping `com.github.TeamNewPipe:NewPipeExtractor`. |
-| `:core:sponsorblock` | Pure JVM Kotlin clients for SponsorBlock, DeArrow, and Return YouTube Dislike. |
+| `:app` | Jetpack Compose UI (`2026.12.00` BOM), Material 3 (`1.5.0`), Koin DI, `HackerTubePlaybackService`, `PlayerController`, `DownloadWorker`, `Media3StreamMuxer`, and bundled XZ seed asset. |
+| `:core:data` | Room `v2` database + FTS4 (`MIGRATION_1_2`), `SeedImporter` (XZ/ZIP streaming), `HackerTubeApiClient`, `SettingsStore`, `BackupManager`, and persistent RYD/DeArrow TTL caches. |
+| `:core:extractor` | `NewPipeVideoExtractor` (`def4573680`), `OkHttpDownloader` with ASCII-sanitized host-scoped cookies, `HttpPoTokenProvider` with invalidation and negative backoff, and `fetchCommentReplies`. |
+| `:core:sponsorblock` | Pure JVM OkHttp clients for SponsorBlock, DeArrow, and Return YouTube Dislike with transient `5xx` retry, `429` circuit breaker, and bounded LRU caches. |
 
-## Compact Offline-First Design (< 17 MB)
+## Under 17 MB — How It Fits
 
-Shipping nearly 20 years of curated video metadata and 39,834 Hacker News comments without blowing up APK size relies on three deliberate choices:
+<img src="docs/assets/seed-pipeline.svg" alt="Offline seed compression and streaming import pipeline" width="100%" />
 
-1. **Deduplicated NDJSON + XZ Compression**: `app/src/main/assets/hackertube_seed.ndjson.xz` (`8,282,324` bytes / ~7.90 MiB) stores videos, taxonomy, playlists, related edges, deduplicated author/story tables, and slice-referenced comment quotes as compact arrays compressed with XZ.
-2. **Zero-Copy Asset Packaging**: `androidResources { noCompress += listOf("xz") }` prevents ZIP from double-compressing the seed so `AssetManager` opens it cleanly and `XZInputStream` (`org.tukaani:xz`) streams rows into Room + FTS4 in bounded memory chunks on first launch.
-3. **R8 Shrinking & Native Muxing**: Release builds enable `isMinifyEnabled = true` and `isShrinkResources = true`, and downloads remux streams using platform `MediaExtractor`/`MediaMuxer` instead of bundling FFmpeg binaries. CI enforces a hard **`< 17,000,000 bytes`** APK size gate on every build.
+<img src="docs/assets/apk-budget.svg" alt="Release APK size budget chart" width="100%" />
 
-## Build Instructions
+- **Compact deduplicated seed**: Upstream catalog records are split into deduplicated story (`31,045`) and author (`17,500`) tables with `[start, len]` quote slices (`31,797,527 B` NDJSON), then XZ-compressed to **`8,282,324 B`** (`3.84x` ratio).
+- **Zero-copy asset storage**: `androidResources { noCompress += listOf("xz") }` stores the seed verbatim so `XZInputStream` (`org.tukaani:xz`) streams rows into Room in bounded memory chunks. During initial seeding, FTS4 sync triggers are dropped and rebuilt once via `rebuildFts()` + `PRAGMA optimize`.
+- **Lean release packaging**: `isMinifyEnabled = true`, `isShrinkResources = true`, `localeFilters += listOf("en")`, unused metadata excludes, and platform `MediaExtractor`/`MediaMuxer` remuxing bring `resources.arsc` down from `532 KB` to **`67,868 B`** and the signed `v1.1.0` APK to **`15,808,062 B`** (`15.08 MiB`, `-486,238 B` vs `v1.0.0`, **`1,191,938 B`** headroom under CI's `< 17,000,000 B` gate).
 
-### Requirements
+## Quick Install
 
-- **JDK**: 17 or 21 (CI uses Temurin 21; bytecode targets Java 17 with `desugar_jdk_libs_nio`).
-- **Android SDK**: `platforms;android-37.2` (`compileSdk` 37, minor API level 2) and `build-tools;36.0.0`.
-- **Gradle**: Included wrapper pinned to `9.8.2`.
-
-### Local Build
-
-1. Clone the repository and create `local.properties` (gitignored):
-   ```bash
-   git clone https://github.com/rsshir60/hackertube-android.git
-   cd hackertube-android
-   ```
-   ```properties
-   sdk.dir=/path/to/Android/Sdk
-   ```
-2. Run tests, lint, and assemble the release APK:
-   ```bash
-   ./gradlew :core:sponsorblock:test :core:extractor:testDebugUnitTest :core:data:testDebugUnitTest :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease
-   ```
-   On Windows PowerShell:
-   ```powershell
-   .\gradlew.bat :core:sponsorblock:test :core:extractor:testDebugUnitTest :core:data:testDebugUnitTest :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease
-   ```
-3. Output APK: `app/build/outputs/apk/release/app-release.apk`.
-
-Without custom signing credentials, `assembleRelease` signs with the standard local debug keystore so the APK installs directly on Android 12+ devices for testing and sideloading.
-
-## GitHub Actions CI & Sideloading Releases
-
-The workflow in [`.github/workflows/android-ci.yml`](.github/workflows/android-ci.yml):
-
-- Runs on pushes and pull requests to `main`, on `v*` tags, and via manual `workflow_dispatch`.
-- Executes unit tests across `:core:sponsorblock`, `:core:extractor`, `:core:data`, and `:app`, runs `:app:lintVitalRelease`, and builds `:app:assembleRelease`.
-- Fails the build if `app-release.apk` is `>= 17,000,000` bytes.
-- Optionally re-signs the APK with a production keystore when repository secrets are configured:
-  - `KEYSTORE_BASE64` — base64-encoded `.jks`/`.keystore` file
-  - `KEYSTORE_PASSWORD` — keystore password
-  - `KEY_ALIAS` — signing key alias
-  - `KEY_PASSWORD` — key password (falls back to `KEYSTORE_PASSWORD` if omitted)
-- Generates `SHA256SUMS.txt` and uploads both `app-release.apk` and `SHA256SUMS.txt` as workflow artifacts.
-- Automatically publishes a GitHub Release on `v*` tags via `softprops/action-gh-release@v3`.
-
-### Installing a Release APK
-
-1. Download `app-release.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/rsshir60/hackertube-android/releases) (or a [GitHub Actions](https://github.com/rsshir60/hackertube-android/actions/workflows/android-ci.yml) run artifact).
-2. Verify integrity:
+1. Download `app-release.apk` and `SHA256SUMS.txt` from [Release v1.1.0](https://github.com/rsshir60/hackertube-android/releases/tag/v1.1.0) (or any [GitHub Actions](https://github.com/rsshir60/hackertube-android/actions/workflows/android-ci.yml) run artifact).
+2. Verify the checksum:
    ```bash
    sha256sum -c SHA256SUMS.txt
    ```
-3. Enable **Install unknown apps** for your browser or file manager on Android 12+, then install `app-release.apk` (or via `adb install -r app-release.apk`).
+   ```powershell
+   Get-FileHash .\app-release.apk -Algorithm SHA256
+   ```
+3. Install on Android 12+ via your file manager (after allowing **Install unknown apps**) or `adb`:
+   ```bash
+   adb install -r app-release.apk
+   ```
 
-> **Note**: APKs signed with a debug keystore (from local builds or unsigned-secret CI runs) and APKs signed with a private release keystore cannot update over each other without uninstalling first.
+> **Signing note**: Until repository signing secrets are configured, CI builds are signed with an ephemeral debug keystore. Two debug-signed APKs from different runners (or a debug build vs a private-key release build) cannot upgrade in place without uninstalling first.
 
-## Credits & Attributions
+## Build from Source
 
-- **Catalog & Taxonomy**: Exported from [hackertube.org](https://hackertube.org) (2007–2026 Hacker News comments archive).
-- **Stream Extraction**: [TeamNewPipe/NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor) (`def4573680`, GPL-3.0-or-later).
-- **Community APIs**: [SponsorBlock](https://sponsor.ajay.app), [DeArrow](https://dearrow.ajay.app), and [Return YouTube Dislike](https://returnyoutubedislikeapi.com).
-- Full library and license inventory: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Requires **JDK 17 or 21** (CI uses Temurin 21; bytecode targets Java 17 with `desugar_jdk_libs_nio`), Android SDK **`platforms;android-37.2`**, and **`build-tools;36.0.0`**. Gradle is pinned via wrapper to `9.8.2` with `distributionSha256Sum` verification.
 
-## Developer
+```bash
+git clone https://github.com/rsshir60/hackertube-android.git
+cd hackertube-android
+echo "sdk.dir=/path/to/Android/Sdk" > local.properties
 
-- **Ranjeet Shirsath** — Android Developer & Creator
-- Repository: [github.com/rsshir60/hackertube-android](https://github.com/rsshir60/hackertube-android)
-- Issues: [github.com/rsshir60/hackertube-android/issues](https://github.com/rsshir60/hackertube-android/issues)
-- Contact: `ranjeetshirsath358@gmail.com`
-- Security disclosures: see [SECURITY.md](SECURITY.md)
+./gradlew \
+  :core:sponsorblock:test \
+  :core:extractor:testDebugUnitTest \
+  :core:data:testDebugUnitTest \
+  :app:testDebugUnitTest \
+  :app:lintVitalRelease \
+  :app:assembleRelease
+```
+
+Windows PowerShell:
+
+```powershell
+.\gradlew.bat `
+  :core:sponsorblock:test `
+  :core:extractor:testDebugUnitTest `
+  :core:data:testDebugUnitTest `
+  :app:testDebugUnitTest `
+  :app:lintVitalRelease `
+  :app:assembleRelease
+```
+
+Output APK: `app/build/outputs/apk/release/app-release.apk`.
+
+Current unit test suite (`33` tests, `0` failures): `SponsorBlockClientTest` (`10`), `DataLayerLogicTest` (`9`), `ExtractorLogicTest` (`7`), `AppLogicTest` (`7`). See [CONTRIBUTING.md](CONTRIBUTING.md) for Windows Gradle cache troubleshooting and PR checks.
+
+## CI & Signing
+
+[`.github/workflows/android-ci.yml`](.github/workflows/android-ci.yml) runs on pushes and pull requests to `main`, `v*` tags, and `workflow_dispatch`:
+
+- Validates the Gradle wrapper checksum via `gradle/actions/wrapper-validation@v6`.
+- Asserts `v*` tag matches `versionName` in `app/build.gradle.kts`.
+- Runs all 4 module test suites, `:app:lintVitalRelease`, and `:app:assembleRelease`.
+- Optionally re-signs `app-release.apk` with `apksigner` when secrets are present:
+
+| Secret | Required | Description |
+| --- | --- | --- |
+| `KEYSTORE_BASE64` | Optional | Base64-encoded JKS or PKCS12 keystore |
+| `KEYSTORE_PASSWORD` | Optional | Keystore password |
+| `KEY_ALIAS` | Optional | Signing key alias |
+| `KEY_PASSWORD` | Optional | Key password (defaults to `KEYSTORE_PASSWORD`) |
+
+- Enforces the `< 17,000,000 B` size gate, checks `zipalign -c -v 4`, verifies signature and `assets/hackertube_seed.ndjson.xz`, writes APK delta/top-entry/JUnit totals to `$GITHUB_STEP_SUMMARY`, and uploads `app-release.apk` + `SHA256SUMS.txt`.
+- On `v*` tags, extracts the matching section from [RELEASE_NOTES.md](RELEASE_NOTES.md) and publishes the GitHub Release via `softprops/action-gh-release@v3`.
+
+## Tech Stack
+
+Versions match [`gradle/libs.versions.toml`](gradle/libs.versions.toml).
+
+| Component | Version |
+| --- | --- |
+| Android Gradle Plugin / Kotlin / KSP | `9.5.3` / `2.5.0` / `2.3.16` |
+| Gradle Wrapper | `9.8.2` |
+| Jetpack Compose BOM / Material 3 | `2026.12.00` / `1.5.0` |
+| Media3 (`exoplayer`, `dash`, `hls`, `datasource-okhttp`, `session`, `ui`, `muxer`) | `1.11.2` |
+| Room / DataStore / WorkManager | `2.8.5` / `1.3.0` / `2.12.0` |
+| Koin / Coil 3 / OkHttp | `4.2.2` / `3.7.0` / `5.5.1` |
+| kotlinx.serialization / kotlinx.coroutines | `1.13.0` / `1.11.0` |
+| NewPipeExtractor / XZ for Java | `def4573680` / `1.13` |
+| `minSdk` / `targetSdk` / `compileSdk` | `31` / `36` / `37.2` |
+
+## Screenshots
+
+On-device screenshots will be added after capture from physical Android hardware (no synthetic mockups).
+
+## Credits, Developer & License
+
+- **Catalog & archive**: [hackertube.org](https://hackertube.org) (2007–2026 Hacker News comments archive).
+- **Stream extraction**: [TeamNewPipe/NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor) (`def4573680`, GPL-3.0-or-later).
+- **Companion APIs**: [SponsorBlock](https://sponsor.ajay.app), [DeArrow](https://dearrow.ajay.app), and [Return YouTube Dislike](https://returnyoutubedislikeapi.com).
+- **Dependencies & licenses**: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Maintainer**: Ranjeet Shirsath — `ranjeetshirsath358@gmail.com` · [Issues](https://github.com/rsshir60/hackertube-android/issues) · [Security Policy](SECURITY.md)
 
 ## License
 
-This project is licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)** because it links against `NewPipeExtractor`. See [LICENSE](LICENSE) for the full verbatim license text and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party licenses and attributions.
+Licensed under **GNU General Public License v3.0 or later (GPL-3.0-or-later)** due to `NewPipeExtractor` integration. Full verbatim text: [LICENSE](LICENSE).

@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 310" width="1200" height="310" role="img" aria-label="HackerTube release APK size budget chart">
+  <rect x="0.5" y="0.5" width="1199" height="309" rx="16" fill="#0F0F0F" stroke="#272727" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="36" y="38" fill="#F1F1F1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="600">Release APK Size Budget</text>
+  <text x="1164" y="38" text-anchor="end" fill="#00D400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600">CI GATE: &lt; 17,000,000 B (PASS)</text>
+  <line x1="36" y1="54" x2="1164" y2="54" stroke="#272727" stroke-width="1"/>
+
+  <!-- Top section: Version comparison (scale: 0 .. 18,000,000 B mapped to x=160 .. 1000, width=840px) -->
+  <!-- px/byte = 840 / 18,000,000 = 0.0000466667 -->
+  <!-- 16,294,300 -> 760.4 px; 15,808,062 -> 737.7 px; 17,000,000 -> 793.3 px (x=953.3) -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+    <!-- Subtle vertical ticks -->
+    <g stroke="#1F1F1F" stroke-width="1">
+      <line x1="160" y1="74" x2="160" y2="152"/>
+      <line x1="347" y1="74" x2="347" y2="152"/>
+      <line x1="533" y1="74" x2="533" y2="152"/>
+      <line x1="720" y1="74" x2="720" y2="152"/>
+      <line x1="907" y1="74" x2="907" y2="152"/>
+    </g>
+
+    <!-- v1.0.0 -->
+    <text x="36" y="99" fill="#AAAAAA" font-size="13" font-weight="600">v1.0.0</text>
+    <rect x="160" y="80" width="840" height="28" rx="6" fill="#1A1A1A"/>
+    <rect x="160" y="80" width="760" height="28" rx="6" fill="#3F3F3F"/>
+    <text x="1016" y="99" fill="#AAAAAA" font-size="12.5">16,294,300 B</text>
+
+    <!-- v1.1.0 -->
+    <text x="36" y="139" fill="#F1F1F1" font-size="13" font-weight="700">v1.1.0</text>
+    <rect x="160" y="120" width="840" height="28" rx="6" fill="#1A1A1A"/>
+    <rect x="160" y="120" width="738" height="28" rx="6" fill="#FF6600"/>
+    <text x="1016" y="139" fill="#F1F1F1" font-size="12.5" font-weight="600">15,808,062 B</text>
+
+    <!-- Headroom annotation inside v1.1.0 track -->
+    <text x="926" y="138" text-anchor="middle" fill="#00D400" font-size="10.5" font-weight="600">-486 KB</text>
+
+    <!-- CI Gate dashed line at 17,000,000 B (x=953) -->
+    <line x1="953" y1="70" x2="953" y2="158" stroke="#FF6600" stroke-width="1.5" stroke-dasharray="4 3"/>
+    <rect x="891" y="156" width="124" height="20" rx="4" fill="#1A1A1A" stroke="#FF6600" stroke-width="1"/>
+    <text x="953" y="170" text-anchor="middle" fill="#FF6600" font-size="10.5" font-weight="600">17.00 MB limit</text>
+
+    <!-- Scale labels -->
+    <g fill="#6E6E6E" font-size="10.5">
+      <text x="160" y="170" text-anchor="middle">0</text>
+      <text x="347" y="170" text-anchor="middle">4 MB</text>
+      <text x="533" y="170" text-anchor="middle">8 MB</text>
+      <text x="720" y="170" text-anchor="middle">12 MB</text>
+      <text x="907" y="170" text-anchor="middle">16 MB</text>
+    </g>
+    <text x="1164" y="170" text-anchor="end" fill="#00D400" font-size="11">1,191,938 B headroom</text>
+  </g>
+
+  <line x1="36" y1="194" x2="1164" y2="194" stroke="#272727" stroke-width="1"/>
+
+  <!-- Bottom section: Proportional breakdown of v1.1.0 (15,808,062 B across x=36..1164, width=1128px) -->
+  <!-- seed: 52.39% = 591px | dex: 45.11% = 509px | arsc: 0.43% = 5px | other: 2.06% = 23px (sum=1128) -->
+  <text x="36" y="218" fill="#F1F1F1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">v1.1.0 Package Breakdown <tspan fill="#AAAAAA" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="400">(15,808,062 B total · 238 ZIP entries)</tspan></text>
+
+  <g transform="translate(36, 230)">
+    <rect x="0" y="0" width="591" height="24" rx="5" fill="#FF6600"/>
+    <rect x="593" y="0" width="505" height="24" rx="4" fill="#3EA6FF"/>
+    <rect x="1100" y="0" width="6" height="24" rx="2" fill="#00D400"/>
+    <rect x="1108" y="0" width="20" height="24" rx="4" fill="#3F3F3F"/>
+  </g>
+
+  <!-- Legend row -->
+  <g transform="translate(36, 278)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">
+    <rect x="0" y="-9" width="10" height="10" rx="2" fill="#FF6600"/>
+    <text x="16" y="0" fill="#F1F1F1">hackertube_seed.ndjson.xz <tspan fill="#AAAAAA">8,282,324 B (52.4%)</tspan></text>
+
+    <rect x="356" y="-9" width="10" height="10" rx="2" fill="#3EA6FF"/>
+    <text x="372" y="0" fill="#F1F1F1">classes.dex <tspan fill="#AAAAAA">7,131,548 B (45.1%)</tspan></text>
+
+    <rect x="634" y="-9" width="10" height="10" rx="2" fill="#00D400"/>
+    <text x="650" y="0" fill="#F1F1F1">resources.arsc <tspan fill="#AAAAAA">67,868 B (0.4%)</tspan></text>
+
+    <rect x="898" y="-9" width="10" height="10" rx="2" fill="#3F3F3F"/>
+    <text x="914" y="0" fill="#F1F1F1">Other + ZIP <tspan fill="#AAAAAA">326,322 B (2.1%)</tspan></text>
+  </g>
+</svg>

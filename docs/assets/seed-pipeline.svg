@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 220" width="1200" height="220" role="img" aria-label="Offline seed compression and streaming import pipeline">
+  <defs>
+    <marker id="arrPipe" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#FF6600"/>
+    </marker>
+    <marker id="arrPipeBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3EA6FF"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1199" height="219" rx="16" fill="#0F0F0F" stroke="#272727" stroke-width="1"/>
+
+  <text x="36" y="36" fill="#F1F1F1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="600">Offline Seed Compression &amp; Import Pipeline</text>
+  <text x="1164" y="36" text-anchor="end" fill="#AAAAAA" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">50,358 NDJSON rows · 0 bad rows</text>
+  <line x1="36" y1="52" x2="1164" y2="52" stroke="#272727" stroke-width="1"/>
+
+  <!-- Stage 1: Raw export -->
+  <g transform="translate(36, 74)">
+    <rect width="194" height="112" rx="10" fill="#1A1A1A" stroke="#272727"/>
+    <text x="16" y="26" fill="#AAAAAA" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600">01 · UPSTREAM EXPORT</text>
+    <text x="16" y="50" fill="#F1F1F1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">hackertube-data.zip</text>
+    <text x="16" y="72" fill="#AAAAAA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">6,454 videos · 39,834</text>
+    <text x="16" y="88" fill="#AAAAAA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">mentions · 27 playlists</text>
+  </g>
+
+  <line x1="230" y1="130" x2="258" y2="130" stroke="#FF6600" stroke-width="1.8" marker-end="url(#arrPipe)"/>
+
+  <!-- Stage 2: Dedup & compact -->
+  <g transform="translate(262, 74)">
+    <rect width="204" height="112" rx="10" fill="#1A1A1A" stroke="#272727"/>
+    <text x="16" y="26" fill="#AAAAAA" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600">02 · DEDUP &amp; SLICE</text>
+    <text x="16" y="50" fill="#F1F1F1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">String Tables</text>
+    <text x="16" y="72" fill="#AAAAAA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">31,045 stories · 17,500</text>
+    <text x="16" y="88" fill="#AAAAAA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">authors · [start, len] quotes</text>
+  </g>
+
+  <line x1="466" y1="130" x2="494" y2="130" stroke="#FF6600" stroke-width="1.8" marker-end="url(#arrPipe)"/>
+
+  <!-- Stage 3: Compact NDJSON -->
+  <g transform="translate(498, 74)">
+    <rect width="184" height="112" rx="10" fill="#1A1A1A" stroke="#272727"/>
+    <text x="16" y="26" fill="#AAAAAA" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600">03 · COMPACT NDJSON</text>
+    <text x="16" y="52" fill="#F1F1F1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="22" font-weight="700">31.80 MB</text>
+    <text x="16" y="74" fill="#AAAAAA" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">31,797,527 bytes</text>
+    <text x="16" y="90" fill="#AAAAAA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Typed array records</text>
+  </g>
+
+  <line x1="682" y1="130" x2="710" y2="130" stroke="#FF6600" stroke-width="1.8" marker-end="url(#arrPipe)"/>
+
+  <!-- Stage 4: XZ / LZMA2 (highlighted) -->
+  <g transform="translate(714, 74)">
+    <rect width="222" height="112" rx="10" fill="#1F1610" stroke="#FF6600" stroke-width="1.4"/>
+    <text x="16" y="26" fill="#FF6600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">04 · XZ / LZMA2 (noCompress)</text>
+    <text x="16" y="52" fill="#F1F1F1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="22" font-weight="700">8.28 MB</text>
+    <text x="16" y="74" fill="#FF6600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">8,282,324 B · 3.84x ratio</text>
+    <text x="16" y="90" fill="#AAAAAA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">hackertube_seed.ndjson.xz</text>
+  </g>
+
+  <line x1="936" y1="130" x2="964" y2="130" stroke="#3EA6FF" stroke-width="1.8" marker-end="url(#arrPipeBlue)"/>
+
+  <!-- Stage 5: Room v2 + FTS4 -->
+  <g transform="translate(968, 74)">
+    <rect width="196" height="112" rx="10" fill="#1A1A1A" stroke="#3EA6FF" stroke-width="1"/>
+    <text x="16" y="26" fill="#3EA6FF" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">05 · ON FIRST LAUNCH</text>
+    <text x="16" y="50" fill="#F1F1F1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">Room v2 + FTS4</text>
+    <text x="16" y="72" fill="#AAAAAA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">XZInputStream chunks</text>
+    <text x="16" y="88" fill="#AAAAAA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Deferred FTS4 rebuild</text>
+  </g>
+</svg>
