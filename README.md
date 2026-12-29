@@ -126,7 +126,7 @@ The workflow in [`.github/workflows/android-ci.yml`](.github/workflows/android-c
   - `KEY_ALIAS` — signing key alias
   - `KEY_PASSWORD` — key password (falls back to `KEYSTORE_PASSWORD` if omitted)
 - Generates `SHA256SUMS.txt` and uploads both `app-release.apk` and `SHA256SUMS.txt` as workflow artifacts.
-- Automatically publishes a GitHub Release on `v*` tags via `softprops/action-gh-release@v2`.
+- Automatically publishes a GitHub Release on `v*` tags via `softprops/action-gh-release@v3`.
 
 ### Installing a Release APK
 
