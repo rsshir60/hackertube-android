@@ -4,6 +4,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import org.hackertube.android.player.PlayerController
+import org.hackertube.android.player.VideoScaleMode
 import org.hackertube.android.util.MAX_PIP_ASPECT_RATIO
 import org.hackertube.android.util.MIN_PIP_ASPECT_RATIO
 import org.hackertube.android.util.clampPipAspectRatio
@@ -190,5 +191,26 @@ class AppLogicTest {
         val audioOnly = PlayerController.buildPlaybackCandidates(info, true, 1080, "AUTO", null, auEn)
         assertEquals("https://rr1.googlevideo.com/a_en", audioOnly[0].uri)
         assertEquals(MimeTypes.APPLICATION_M3U8, audioOnly[1].mimeType)
+    }
+
+    @Test
+    fun videoScaleModeCyclesPersistsAndFallsBackToFit() {
+        val modes = VideoScaleMode.entries
+        assertEquals(8, modes.size)
+        var cur = VideoScaleMode.FIT
+        val visited = mutableListOf<VideoScaleMode>()
+        repeat(modes.size) {
+            visited += cur
+            cur = cur.next()
+        }
+        assertEquals(modes, visited)
+        assertEquals(VideoScaleMode.FIT, cur)
+
+        assertEquals(VideoScaleMode.CROP, VideoScaleMode.fromName("CROP"))
+        assertEquals(VideoScaleMode.RATIO_16_9, VideoScaleMode.fromName("RATIO_16_9"))
+        assertEquals(VideoScaleMode.FIT, VideoScaleMode.fromName("UNKNOWN_MODE"))
+        assertEquals(VideoScaleMode.FIT, VideoScaleMode.fromName(null))
+        assertEquals(16f / 9f, VideoScaleMode.RATIO_16_9.forcedAspectRatio ?: 0f, 0.001f)
+        assertEquals(4f / 3f, VideoScaleMode.RATIO_4_3.forcedAspectRatio ?: 0f, 0.001f)
     }
 }

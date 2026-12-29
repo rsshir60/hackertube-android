@@ -1,10 +1,10 @@
 package org.hackertube.android.player
 
-import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import androidx.core.content.ContextCompat
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -13,10 +13,15 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
-import androidx.media3.session.MediaController
-import androidx.media3.session.SessionToken
-import com.google.common.util.concurrent.ListenableFuture
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,17 +33,21 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import org.hackertube.android.util.clampPipAspectRatio
+import org.hackertube.android.util.isYouTubeWebHost
 import org.hackertube.data.db.DownloadDao
 import org.hackertube.data.repository.CatalogRepository
 import org.hackertube.data.repository.LibraryRepository
 import org.hackertube.data.settings.SettingsStore
 import org.hackertube.extractor.ExtractedStreamInfo
 import org.hackertube.extractor.ExtractionResult
+import org.hackertube.extractor.OkHttpDownloader
 import org.hackertube.extractor.StreamTrack
 import org.hackertube.extractor.SubtitleTrack
 import org.hackertube.extractor.VideoChapter
 import org.hackertube.extractor.VideoExtractor
+import org.hackertube.extractor.YouTubeCookieJar
 import org.hackertube.sponsorblock.PlaybackSkipCommand
 import org.hackertube.sponsorblock.SponsorBlockClient
 import org.hackertube.sponsorblock.SponsorBlockPlaybackController
@@ -94,6 +103,31 @@ data class PlayerUiState(
     val captchaUrl: String? = null
 )
 
+enum class VideoScaleMode(
+    val shortLabel: String,
+    val label: String,
+    val forcedAspectRatio: Float? = null
+) {
+    FIT("FIT", "Fit"),
+    CROP("CROP", "Crop"),
+    STRETCH("FILL", "Stretch"),
+    FIT_WIDTH("WIDTH", "Fit width"),
+    FIT_HEIGHT("HEIGHT", "Fit height"),
+    CENTER("1:1", "Center (original)"),
+    RATIO_16_9("16:9", "16:9", forcedAspectRatio = 16f / 9f),
+    RATIO_4_3("4:3", "4:3", forcedAspectRatio = 4f / 3f);
+
+    fun next(): VideoScaleMode {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+
+    companion object {
+        fun fromName(name: String?): VideoScaleMode =
+            entries.firstOrNull { it.name == name } ?: FIT
+    }
+}
+
 @UnstableApi
 class PlayerController(
     private val context: Context,
@@ -102,17 +136,18 @@ class PlayerController(
     private val catalogRepo: CatalogRepository,
     private val libraryRepo: LibraryRepository,
     private val downloadDao: DownloadDao,
-    private val settingsStore: SettingsStore
+    private val settingsStore: SettingsStore,
+    private val httpClient: OkHttpClient,
+    private val cookieJar: YouTubeCookieJar
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val sbController = SponsorBlockPlaybackController()
-    private var controllerFuture: ListenableFuture<MediaController>? = null
-    private var mediaController: MediaController? = null
+    private var exoPlayer: ExoPlayer? = null
+    private var serviceStarted = false
     private var tickerJob: Job? = null
     private var loadJob: Job? = null
     private var sponsorJob: Job? = null
     private var undoClearJob: Job? = null
-    private var connectTimeoutJob: Job? = null
     private var resumeWriteCounter = 0
     private var savedVolumeBeforeMute = 1.0f
     private var urlRefreshedForCurrentVideo = false
@@ -139,77 +174,133 @@ class PlayerController(
     private val _progress = MutableStateFlow(PlaybackProgress())
     val progress: StateFlow<PlaybackProgress> = _progress.asStateFlow()
 
-    // Reactive player handle so PlayerView attaches reliably when MediaController connects asynchronously.
+    // Reactive player handle backed directly by an in-process ExoPlayer (0 ms attach, zero Binder stall).
     private val _playerFlow = MutableStateFlow<Player?>(null)
     val playerFlow: StateFlow<Player?> = _playerFlow.asStateFlow()
 
     val playerOrNull: Player?
-        get() = mediaController
+        get() = exoPlayer
 
-    fun ensureConnected(onReady: ((MediaController) -> Unit)? = null) {
-        mediaController?.let {
+    fun getOrCreatePlayer(): ExoPlayer {
+        exoPlayer?.let {
             if (tickerJob?.isActive != true) startTicker()
-            onReady?.invoke(it)
-            return
+            return it
         }
-        if (controllerFuture == null) {
-            val token = SessionToken(context, ComponentName(context, HackerTubePlaybackService::class.java))
-            val future = MediaController.Builder(context, token).buildAsync()
-            controllerFuture = future
-
-            connectTimeoutJob?.cancel()
-            connectTimeoutJob = scope.launch {
-                delay(CONNECT_TIMEOUT_MS)
-                if (mediaController == null) {
-                    val stale = controllerFuture
-                    controllerFuture = null
-                    _playerFlow.value = null
-                    try {
-                        stale?.let { MediaController.releaseFuture(it) }
-                    } catch (_: Exception) {
-                    }
-                    _state.value = _state.value.copy(
-                        isBuffering = false,
-                        loadingStage = null,
-                        error = "Could not connect to playback service"
-                    )
+        // Send YouTube Cookie/Referer/Origin only on youtube.com/youtu.be; strip them from
+        // googlevideo.com CDN and all third-party hops so streams only carry User-Agent.
+        val playbackClient = httpClient.newBuilder()
+            .addNetworkInterceptor { chain ->
+                val req = chain.request()
+                val host = req.url.host.lowercase()
+                val builder = req.newBuilder()
+                if (isYouTubeWebHost(host)) {
+                    builder.header("Referer", "https://www.youtube.com/")
+                    builder.header("Origin", "https://www.youtube.com")
+                    val cookie = cookieJar.buildHeader(req.header("Cookie"))
+                    if (cookie.isNotBlank()) builder.header("Cookie", cookie) else builder.removeHeader("Cookie")
+                } else {
+                    builder.removeHeader("Cookie")
+                    builder.removeHeader("Referer")
+                    builder.removeHeader("Origin")
                 }
+                chain.proceed(builder.build())
+            }
+            .build()
+
+        val okFactory = OkHttpDataSource.Factory(playbackClient)
+            .setUserAgent(OkHttpDownloader.DEFAULT_USER_AGENT)
+        val dataSourceFactory = DefaultDataSource.Factory(context, okFactory)
+        val delegateFactory = DefaultMediaSourceFactory(dataSourceFactory)
+
+        val mergingFactory = object : MediaSource.Factory {
+            override fun setDrmSessionManagerProvider(drmSessionManagerProvider: DrmSessionManagerProvider): MediaSource.Factory {
+                delegateFactory.setDrmSessionManagerProvider(drmSessionManagerProvider)
+                return this
             }
 
-            future.addListener({
-                val ctrl = try {
-                    future.get()
-                } catch (_: Exception) {
-                    null
-                }
-                connectTimeoutJob?.cancel()
-                if (ctrl == null) {
-                    controllerFuture = null
-                    _playerFlow.value = null
-                    _state.value = _state.value.copy(
-                        isBuffering = false,
-                        loadingStage = null,
-                        error = "Could not connect to playback service"
-                    )
-                    return@addListener
-                }
-                mediaController = ctrl
-                _playerFlow.value = ctrl
-                ctrl.addListener(playerListener)
-                startTicker()
-                onReady?.invoke(ctrl)
-            }, ContextCompat.getMainExecutor(context))
-        } else {
-            controllerFuture?.addListener({
-                mediaController?.let { onReady?.invoke(it) }
-            }, ContextCompat.getMainExecutor(context))
+            override fun setLoadErrorHandlingPolicy(loadErrorHandlingPolicy: LoadErrorHandlingPolicy): MediaSource.Factory {
+                delegateFactory.setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
+                return this
+            }
+
+            override fun getSupportedTypes(): IntArray = delegateFactory.supportedTypes
+
+            override fun createMediaSource(mediaItem: MediaItem): MediaSource {
+                val extras = mediaItem.requestMetadata.extras
+                val audioUrl = extras?.getString(HackerTubePlaybackService.EXTRA_AUDIO_URL)
+                val videoSource = delegateFactory.createMediaSource(mediaItem)
+                if (audioUrl.isNullOrBlank()) return videoSource
+                val audioMime = extras.getString(HackerTubePlaybackService.EXTRA_AUDIO_MIME)
+                val audioItem = MediaItem.Builder()
+                    .setMediaId("${mediaItem.mediaId}_audio")
+                    .setUri(audioUrl)
+                    .apply { if (!audioMime.isNullOrBlank()) setMimeType(audioMime) }
+                    .build()
+                val audioSource = delegateFactory.createMediaSource(audioItem)
+                return MergingMediaSource(videoSource, audioSource)
+            }
+        }
+
+        val player = ExoPlayer.Builder(context)
+            .setMediaSourceFactory(mergingFactory)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .setUsage(C.USAGE_MEDIA)
+                    .build(),
+                true
+            )
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setSeekBackIncrementMs(10_000L)
+            .setSeekForwardIncrementMs(10_000L)
+            .build()
+        player.addListener(playerListener)
+        exoPlayer = player
+        _playerFlow.value = player
+        startTicker()
+        return player
+    }
+
+    fun ensureConnected(onReady: ((ExoPlayer) -> Unit)? = null) {
+        scope.launch {
+            val player = getOrCreatePlayer()
+            onReady?.invoke(player)
+        }
+    }
+
+    private fun startPlaybackServiceSafely() {
+        if (serviceStarted) return
+        val intent = Intent(context, HackerTubePlaybackService::class.java)
+        // Use startService (never startForegroundService) so Android 12-16 cannot crash with
+        // ForegroundServiceDidNotStartInTimeException when playback buffers/errors within 5s;
+        // Media3 MediaSessionService promotes itself to foreground once active playback begins.
+        try {
+            context.startService(intent)
+            serviceStarted = true
+        } catch (_: IllegalStateException) {
+        } catch (_: SecurityException) {
+        }
+    }
+
+    private fun stopPlaybackServiceSafely() {
+        if (!serviceStarted) return
+        serviceStarted = false
+        try {
+            context.stopService(Intent(context, HackerTubePlaybackService::class.java))
+        } catch (_: Exception) {
         }
     }
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _state.value = _state.value.copy(isPlaying = isPlaying)
-            if (isPlaying) resetStallWatchdog() else persistResume()
+            if (isPlaying) {
+                resetStallWatchdog()
+                startPlaybackServiceSafely()
+            } else {
+                persistResume()
+            }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -223,7 +314,8 @@ class PlayerController(
                 Player.STATE_READY -> {
                     resetStallWatchdog()
                     urlRefreshedForCurrentVideo = false
-                    val dur = mediaController?.duration?.coerceAtLeast(0L) ?: 0L
+                    startPlaybackServiceSafely()
+                    val dur = exoPlayer?.duration?.coerceAtLeast(0L) ?: 0L
                     val nextProg = _progress.value.copy(durationMs = dur)
                     if (nextProg != _progress.value) _progress.value = nextProg
                     _state.value = _state.value.copy(
@@ -263,7 +355,7 @@ class PlayerController(
                 .firstOrNull()
             val is403 = httpErr?.responseCode == 403
             val vid = loadedMediaVid ?: _state.value.currentVid
-            val pos = mediaController?.currentPosition?.coerceAtLeast(0L) ?: _progress.value.positionMs
+            val pos = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: _progress.value.positionMs
 
             // Refresh expired signed URLs once on HTTP 403 before walking backup candidates.
             if (is403 && vid != null && !urlRefreshedForCurrentVideo && !_state.value.isPlayingOffline) {
@@ -637,7 +729,7 @@ class PlayerController(
                     title = info.title.ifBlank { title },
                     channel = info.uploader.ifBlank { channel },
                     chapters = info.chapters,
-                    loadingStage = "Connecting player…",
+                    loadingStage = "Loading stream…",
                     activeSubtitleTag = subtitleTrack?.languageTag,
                     audioTracks = audioOptions,
                     selectedAudioTrackKey = matchedAudio?.let(::audioTrackKey),
@@ -682,10 +774,15 @@ class PlayerController(
         audioOverlayUrl: String? = null,
         audioOverlayMime: String? = null
     ): MediaItem {
+        val displayTitle = title.ifBlank { vid }
+        val displayArtist = channel.ifBlank { "HackerTube" }
+        val artworkUrl = thumb.ifBlank { "https://i.ytimg.com/vi/$vid/hq2.jpg" }
         val metadataBuilder = MediaMetadata.Builder()
-            .setTitle(title)
-            .setArtist(channel)
-        if (thumb.isNotBlank()) metadataBuilder.setArtworkUri(Uri.parse(thumb))
+            .setTitle(displayTitle)
+            .setDisplayTitle(displayTitle)
+            .setArtist(displayArtist)
+            .setSubtitle(displayArtist)
+            .setArtworkUri(Uri.parse(artworkUrl))
 
         val reqMetaBuilder = MediaItem.RequestMetadata.Builder().setMediaUri(uri)
         if (!audioOverlayUrl.isNullOrBlank()) {
@@ -719,7 +816,7 @@ class PlayerController(
         return builder.build()
     }
 
-    private fun applyTrackSelectionParams(ctrl: MediaController, maxHeight: Int, preferredAudioLanguage: String?) {
+    private fun applyTrackSelectionParams(ctrl: ExoPlayer, maxHeight: Int, preferredAudioLanguage: String?) {
         val params = ctrl.trackSelectionParameters.buildUpon().apply {
             if (maxHeight > 0) {
                 setMaxVideoSize(Int.MAX_VALUE, maxHeight)
@@ -745,25 +842,25 @@ class PlayerController(
         maxHeight: Int,
         preferredAudioLanguage: String? = null
     ) {
-        ensureConnected { ctrl ->
-            if (_state.value.currentVid != vid) return@ensureConnected
-            loadedMediaVid = vid
-            applyTrackSelectionParams(ctrl, maxHeight, preferredAudioLanguage)
-            ctrl.setMediaItem(item, resumeMs.coerceAtLeast(0L))
-            ctrl.setPlaybackSpeed(speed)
-            ctrl.prepare()
-            ctrl.playWhenReady = true
-            _state.value = _state.value.copy(
-                isPlayingOffline = offline,
-                selectedQualityLabel = qualityLabel,
-                playbackSpeed = speed
-            )
-        }
+        if (_state.value.currentVid != vid) return
+        val ctrl = getOrCreatePlayer()
+        loadedMediaVid = vid
+        applyTrackSelectionParams(ctrl, maxHeight, preferredAudioLanguage)
+        ctrl.setMediaItem(item, resumeMs.coerceAtLeast(0L))
+        ctrl.setPlaybackSpeed(speed)
+        ctrl.prepare()
+        ctrl.playWhenReady = true
+        startPlaybackServiceSafely()
+        _state.value = _state.value.copy(
+            isPlayingOffline = offline,
+            selectedQualityLabel = qualityLabel,
+            playbackSpeed = speed
+        )
     }
 
     private fun restoreVolumeIfMuted() {
         if (_state.value.mutedBySponsorBlock) {
-            mediaController?.volume = savedVolumeBeforeMute
+            exoPlayer?.volume = savedVolumeBeforeMute
             _state.value = _state.value.copy(mutedBySponsorBlock = false)
         }
     }
@@ -782,23 +879,23 @@ class PlayerController(
     }
 
     fun togglePlayPause() {
-        mediaController?.let { if (it.isPlaying) it.pause() else it.play() }
+        exoPlayer?.let { if (it.isPlaying) it.pause() else it.play() }
     }
 
     fun seekTo(positionMs: Long) {
         val clamped = positionMs.coerceAtLeast(0L)
-        mediaController?.seekTo(clamped)
+        exoPlayer?.seekTo(clamped)
         _progress.value = _progress.value.copy(positionMs = clamped)
     }
 
     fun seekBy(deltaMs: Long) {
-        val ctrl = mediaController ?: return
+        val ctrl = exoPlayer ?: return
         val target = (ctrl.currentPosition + deltaMs).coerceIn(0L, ctrl.duration.coerceAtLeast(0L))
         ctrl.seekTo(target)
     }
 
     fun setSpeed(speed: Float) {
-        mediaController?.setPlaybackSpeed(speed)
+        exoPlayer?.setPlaybackSpeed(speed)
         _state.value = _state.value.copy(playbackSpeed = speed)
     }
 
@@ -806,7 +903,7 @@ class PlayerController(
         val info = lastStreamInfo ?: return
         val vid = _state.value.currentVid ?: return
         if (_state.value.isPlayingOffline) return
-        val pos = mediaController?.currentPosition ?: 0L
+        val pos = exoPlayer?.currentPosition ?: 0L
         val sub = activeSubtitleTrack
         val audio = activeAudioTrack
         loadJob?.cancel()
@@ -827,7 +924,7 @@ class PlayerController(
 
     fun toggleAudioOnly() {
         val vid = _state.value.currentVid ?: return
-        val pos = mediaController?.currentPosition ?: 0L
+        val pos = exoPlayer?.currentPosition ?: 0L
         val nextAudioOnly = !_state.value.audioOnly
         val height = activePreferredHeight
         val sub = activeSubtitleTrack
@@ -850,7 +947,7 @@ class PlayerController(
 
     fun selectSubtitle(track: SubtitleTrack?) {
         val vid = _state.value.currentVid ?: return
-        val pos = mediaController?.currentPosition ?: 0L
+        val pos = exoPlayer?.currentPosition ?: 0L
         val audioOnly = _state.value.audioOnly
         val height = activePreferredHeight
         val audio = activeAudioTrack
@@ -873,7 +970,7 @@ class PlayerController(
     fun selectAudioTrack(track: StreamTrack?) {
         val vid = _state.value.currentVid ?: return
         if (_state.value.isPlayingOffline) return
-        val pos = mediaController?.currentPosition ?: 0L
+        val pos = exoPlayer?.currentPosition ?: 0L
         val audioOnly = _state.value.audioOnly
         val height = activePreferredHeight
         val sub = activeSubtitleTrack
@@ -917,7 +1014,7 @@ class PlayerController(
     }
 
     fun playPreviousInQueue() {
-        val pos = mediaController?.currentPosition ?: _progress.value.positionMs
+        val pos = exoPlayer?.currentPosition ?: _progress.value.positionMs
         if (pos > 4_000L) {
             seekTo(0L)
             return
@@ -949,8 +1046,9 @@ class PlayerController(
         activePreferredHeight = null
         activeSubtitleTrack = null
         activeAudioTrack = null
-        mediaController?.stop()
-        mediaController?.clearMediaItems()
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
+        stopPlaybackServiceSafely()
         _progress.value = PlaybackProgress()
         _state.value = PlayerUiState()
     }
@@ -959,7 +1057,7 @@ class PlayerController(
         tickerJob?.cancel()
         tickerJob = scope.launch {
             while (isActive) {
-                val ctrl = mediaController
+                val ctrl = exoPlayer
                 if (ctrl != null && _state.value.currentVid != null) {
                     val pos = ctrl.currentPosition.coerceAtLeast(0L)
                     val dur = ctrl.duration.coerceAtLeast(0L)
@@ -1054,7 +1152,7 @@ class PlayerController(
 
     fun persistResume() {
         val vid = loadedMediaVid ?: return
-        val ctrl = mediaController ?: return
+        val ctrl = exoPlayer ?: return
         val pState = ctrl.playbackState
         if (pState == Player.STATE_IDLE) return
         val pos = ctrl.currentPosition.coerceAtLeast(0L)
@@ -1067,7 +1165,6 @@ class PlayerController(
     }
 
     companion object {
-        private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val BUFFERING_STALL_TICKS = 75 // 75 * 200ms = 15s
 
         fun audioTrackKey(track: StreamTrack): String {

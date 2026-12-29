@@ -18,8 +18,10 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
@@ -77,12 +79,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -92,6 +97,7 @@ import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.delay
 import org.hackertube.android.player.PlayerController
+import org.hackertube.android.player.VideoScaleMode
 import org.hackertube.android.ui.components.DownloadOptionsSheet
 import org.hackertube.android.ui.components.HtChip
 import org.hackertube.android.ui.components.HtIcons
@@ -107,7 +113,7 @@ import org.hackertube.android.util.formatDurationMs
 import org.koin.compose.koinInject
 
 @OptIn(UnstableApi::class)
-@kotlin.OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun WatchScreen(
     vid: String,
@@ -134,7 +140,11 @@ fun WatchScreen(
 
     var showControls by remember { mutableStateOf(true) }
     var isFullscreen by remember { mutableStateOf(false) }
-    var zoomVideo by remember { mutableStateOf(false) }
+    var scaleMode by remember {
+        mutableStateOf(VideoScaleMode.fromName(playerPrefs.getString("video_scale_mode", null)))
+    }
+    var videoPixelSize by remember { mutableStateOf(IntSize.Zero) }
+    var boxPixelSize by remember { mutableStateOf(IntSize.Zero) }
     var subtitleSizeSp by remember { mutableFloatStateOf(playerPrefs.getFloat("subtitle_size_sp", 15f)) }
     var touchLocked by remember { mutableStateOf(false) }
     var descExpanded by remember { mutableStateOf(false) }
@@ -142,8 +152,34 @@ fun WatchScreen(
     var showPlaylistSheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showQualitySheet by remember { mutableStateOf(false) }
+    var showScaleSheet by remember { mutableStateOf(false) }
     var showSubtitleSheet by remember { mutableStateOf(false) }
     var gestureHud by remember { mutableStateOf<String?>(null) }
+
+    val applyScaleMode: (VideoScaleMode) -> Unit = { next ->
+        scaleMode = next
+        playerPrefs.edit().putString("video_scale_mode", next.name).apply()
+        gestureHud = next.label
+    }
+
+    LaunchedEffect(connectedPlayer) {
+        val vs = connectedPlayer?.videoSize
+        if (vs != null && vs.width > 0 && vs.height > 0) {
+            videoPixelSize = IntSize(vs.width, vs.height)
+        }
+    }
+    DisposableEffect(connectedPlayer) {
+        val p = connectedPlayer
+        val sizeListener = object : androidx.media3.common.Player.Listener {
+            override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoPixelSize = IntSize(videoSize.width, videoSize.height)
+                }
+            }
+        }
+        p?.addListener(sizeListener)
+        onDispose { p?.removeListener(sizeListener) }
+    }
 
     LaunchedEffect(vid) {
         playerController.ensureConnected()
@@ -216,6 +252,8 @@ fun WatchScreen(
         Box(
             modifier = boxMod
                 .background(Color.Black)
+                .clipToBounds()
+                .onSizeChanged { boxPixelSize = it }
                 .pointerInput(touchLocked) {
                     detectTapGestures(
                         onTap = { showControls = !showControls },
@@ -259,13 +297,11 @@ fun WatchScreen(
                             val event = awaitPointerEvent()
                             if (!touchLocked && event.changes.size >= 2) {
                                 val zoom = event.calculateZoom()
-                                if (zoom > 1.12f && !zoomVideo) {
-                                    zoomVideo = true
-                                    gestureHud = "Zoom: Fill"
+                                if (zoom > 1.12f && scaleMode != VideoScaleMode.CROP) {
+                                    applyScaleMode(VideoScaleMode.CROP)
                                     event.changes.forEach { it.consume() }
-                                } else if (zoom < 0.88f && zoomVideo) {
-                                    zoomVideo = false
-                                    gestureHud = "Zoom: Fit"
+                                } else if (zoom < 0.88f && scaleMode != VideoScaleMode.FIT) {
+                                    applyScaleMode(VideoScaleMode.FIT)
                                     event.changes.forEach { it.consume() }
                                 }
                             }
@@ -274,15 +310,22 @@ fun WatchScreen(
                 }
         ) {
             if (!playerState.audioOnly) {
+                val media3ResizeMode = when (scaleMode) {
+                    VideoScaleMode.FIT, VideoScaleMode.CENTER, VideoScaleMode.RATIO_16_9, VideoScaleMode.RATIO_4_3 ->
+                        AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    VideoScaleMode.CROP -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    VideoScaleMode.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                    VideoScaleMode.FIT_WIDTH -> AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH
+                    VideoScaleMode.FIT_HEIGHT -> AspectRatioFrameLayout.RESIZE_MODE_FIXED_HEIGHT
+                }
+                val contentFrame = { pv: PlayerView ->
+                    pv.findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)
+                }
                 AndroidView(
                     factory = { c ->
                         PlayerView(c).apply {
                             useController = false
-                            resizeMode = if (zoomVideo && isFullscreen) {
-                                AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                            } else {
-                                AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            }
+                            resizeMode = media3ResizeMode
                             player = connectedPlayer
                             subtitleView?.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleSizeSp)
                             keepScreenOn = playerState.isPlaying
@@ -292,12 +335,38 @@ fun WatchScreen(
                         if (pv.player !== connectedPlayer) {
                             pv.player = connectedPlayer
                         }
-                        val desiredResize = if (zoomVideo && isFullscreen) {
-                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        if (pv.resizeMode != media3ResizeMode) pv.resizeMode = media3ResizeMode
+                        val frame = contentFrame(pv)
+                        val forcedAr = scaleMode.forcedAspectRatio
+                        val rawAr = if (videoPixelSize.width > 0 && videoPixelSize.height > 0) {
+                            videoPixelSize.width.toFloat() / videoPixelSize.height.toFloat()
                         } else {
-                            AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            0f
                         }
-                        if (pv.resizeMode != desiredResize) pv.resizeMode = desiredResize
+                        if (frame != null) {
+                            val targetAr = forcedAr ?: rawAr
+                            if (targetAr > 0f) frame.setAspectRatio(targetAr)
+                            val targetResize = if (forcedAr != null) {
+                                AspectRatioFrameLayout.RESIZE_MODE_FILL
+                            } else {
+                                media3ResizeMode
+                            }
+                            if (frame.resizeMode != targetResize) frame.resizeMode = targetResize
+                        }
+                        if (scaleMode == VideoScaleMode.CENTER && videoPixelSize.width > 0 && videoPixelSize.height > 0 &&
+                            boxPixelSize.width > 0 && boxPixelSize.height > 0
+                        ) {
+                            val fitScale = minOf(
+                                boxPixelSize.width.toFloat() / videoPixelSize.width.toFloat(),
+                                boxPixelSize.height.toFloat() / videoPixelSize.height.toFloat()
+                            ).coerceAtLeast(0.01f)
+                            val centerFactor = (1f / fitScale).coerceIn(0.25f, 1.0f)
+                            frame?.scaleX = centerFactor
+                            frame?.scaleY = centerFactor
+                        } else {
+                            frame?.scaleX = 1f
+                            frame?.scaleY = 1f
+                        }
                         pv.subtitleView?.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleSizeSp)
                         pv.keepScreenOn = playerState.isPlaying
                     },
@@ -425,6 +494,20 @@ fun WatchScreen(
                             }
                             IconButton(onClick = { showSpeedSheet = true }) {
                                 Text("${playerState.playbackSpeed}x", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                            if (!playerState.audioOnly) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (scaleMode == VideoScaleMode.FIT) Color(0x44FFFFFF) else colors.accent.copy(alpha = 0.85f))
+                                        .combinedClickable(
+                                            onClick = { applyScaleMode(scaleMode.next()) },
+                                            onLongClick = { showScaleSheet = true }
+                                        )
+                                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                                ) {
+                                    Text(scaleMode.shortLabel, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
                             }
                             IconButton(onClick = onEnterPip) {
                                 Icon(HtIcons.Pip, contentDescription = "Picture-in-Picture", tint = Color.White)
@@ -982,6 +1065,47 @@ fun WatchScreen(
                         }.padding(vertical = 12.dp)
                     )
                 }
+                Spacer(Modifier.height(14.dp))
+                Text("VIDEO DISPLAY / SCALE", color = colors.muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.6.sp)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    VideoScaleMode.entries.forEach { mode ->
+                        HtChip(mode.label, scaleMode == mode, onClick = {
+                            applyScaleMode(mode)
+                            showQualitySheet = false
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    if (!isInPipMode && showScaleSheet) {
+        ModalBottomSheet(onDismissRequest = { showScaleSheet = false }, containerColor = colors.bg) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp)) {
+                Text("Video scale / aspect", style = MaterialTheme.typography.titleLarge, color = colors.text)
+                Spacer(Modifier.height(10.dp))
+                VideoScaleMode.entries.forEach { mode ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                applyScaleMode(mode)
+                                showScaleSheet = false
+                            }
+                            .padding(vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            mode.label,
+                            color = if (scaleMode == mode) colors.accent else colors.text,
+                            fontWeight = if (scaleMode == mode) FontWeight.SemiBold else FontWeight.Normal,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(mode.shortLabel, color = colors.muted, fontSize = 12.sp)
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
             }
         }
     }

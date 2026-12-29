@@ -104,7 +104,7 @@ val coreModule = module {
     single { LibraryRepository(get()) }
     single { BackupManager(get(), get()) }
 
-    single { PlayerController(androidContext(), get(), get(), get(), get(), get(), get()) }
+    single { PlayerController(androidContext(), get(), get(), get(), get(), get(), get(), get(), get()) }
     single { AppDownloadManager(androidContext(), get(), get(), get(), WorkManager.getInstance(androidContext())) }
 }
 
