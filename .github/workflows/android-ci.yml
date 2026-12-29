@@ -1,0 +1,162 @@
+name: Android CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test, Lint, Build & Size Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "platforms;android-37.2" "build-tools;36.0.0" "platform-tools"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x gradlew
+
+      - name: Run unit tests, lintVitalRelease, and assembleRelease
+        run: |
+          ./gradlew --no-daemon \
+            :core:sponsorblock:test \
+            :core:extractor:testDebugUnitTest \
+            :core:data:testDebugUnitTest \
+            :app:testDebugUnitTest \
+            :app:lintVitalRelease \
+            :app:assembleRelease
+
+      # Optional production signing via repository secrets:
+      #   KEYSTORE_BASE64   - base64-encoded JKS/PKCS12 keystore
+      #   KEYSTORE_PASSWORD - keystore password
+      #   KEY_ALIAS         - signing key alias
+      #   KEY_PASSWORD      - key password (optional; defaults to KEYSTORE_PASSWORD)
+      # Builds without these secrets remain installable via Gradle's local debug signingConfig.
+      - name: Optional release signing via GitHub Secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [[ -z "${KEYSTORE_BASE64}" || -z "${KEYSTORE_PASSWORD}" || -z "${KEY_ALIAS}" ]]; then
+            echo "Signing secrets not fully configured; keeping default assembleRelease signature."
+            exit 0
+          fi
+
+          KS_PATH="${RUNNER_TEMP}/release.keystore"
+          SIGNED_APK="${RUNNER_TEMP}/app-release-signed.apk"
+          trap 'rm -f "${KS_PATH}" "${SIGNED_APK}"' EXIT
+
+          printf '%s' "${KEYSTORE_BASE64}" | base64 --decode > "${KS_PATH}"
+          EFFECTIVE_KEY_PASS="${KEY_PASSWORD:-${KEYSTORE_PASSWORD}}"
+
+          BUILD_TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
+          "${BUILD_TOOLS}/apksigner" sign \
+            --ks "${KS_PATH}" \
+            --ks-pass "env:KEYSTORE_PASSWORD" \
+            --ks-key-alias "${KEY_ALIAS}" \
+            --key-pass "env:EFFECTIVE_KEY_PASS" \
+            --out "${SIGNED_APK}" \
+            "${APK_PATH}"
+          mv "${SIGNED_APK}" "${APK_PATH}"
+          echo "Re-signed app-release.apk with configured release keystore."
+
+      - name: Verify APK signature, seed asset, size gate (< 17 MB), and SHA-256
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          test -f "${APK_PATH}"
+
+          SIZE_BYTES="$(stat -c%s "${APK_PATH}")"
+          MAX_BYTES=17000000
+          echo "app-release.apk size: ${SIZE_BYTES} bytes (limit: ${MAX_BYTES} bytes)"
+          if (( SIZE_BYTES >= MAX_BYTES )); then
+            echo "::error::APK size ${SIZE_BYTES} bytes exceeds limit (< ${MAX_BYTES} bytes)."
+            exit 1
+          fi
+
+          BUILD_TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
+          "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${APK_PATH}"
+          unzip -l "${APK_PATH}" | grep -F "assets/hackertube_seed.ndjson.xz"
+
+          mkdir -p release-out
+          cp "${APK_PATH}" release-out/app-release.apk
+          (cd release-out && sha256sum app-release.apk > SHA256SUMS.txt)
+          cat release-out/SHA256SUMS.txt
+
+      - name: Upload release APK and checksum artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hackertube-release-apk
+          path: |
+            release-out/app-release.apk
+            release-out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: '**/build/test-results/**/*.xml'
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: hackertube-release-apk
+          path: release-out
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-out/app-release.apk
+            release-out/SHA256SUMS.txt
+          generate_release_notes: true

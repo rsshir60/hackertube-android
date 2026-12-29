@@ -1,0 +1,42 @@
+# Gradle & Kotlin build caches
+.gradle/
+.kotlin/
+build/
+**/build/
+
+# Android / JVM outputs
+*.apk
+*.aab
+*.ap_
+*.dex
+*.idsig
+*.class
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local machine & signing secrets (never commit)
+local.properties
+keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+
+# OS & crash/log artifacts
+.DS_Store
+Thumbs.db
+*.log
+hs_err_pid*
+replay_pid*
+
+# Explicitly keep wrapper binary, bundled offline catalog seed, and Room schemas
+!gradle/wrapper/gradle-wrapper.jar
+!app/src/main/assets/hackertube_seed.ndjson.xz
+!core/data/schemas/
+!core/data/schemas/**

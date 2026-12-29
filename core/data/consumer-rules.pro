@@ -1,0 +1,3 @@
+-keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
+-keepclassmembers class org.hackertube.data.remote.** { *; }
+-keepclassmembers class org.hackertube.data.backup.** { *; }
