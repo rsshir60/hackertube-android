@@ -2,6 +2,8 @@ package org.hackertube.android
 
 import android.Manifest
 import android.app.PictureInPictureParams
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -34,6 +36,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationBar
@@ -46,6 +51,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
@@ -53,6 +59,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -110,6 +117,8 @@ class MainActivity : ComponentActivity() {
     private var deepLinkVideoId by mutableStateOf<String?>(null)
     private var isInPipMode by mutableStateOf(false)
     private var canAutoEnterPip = false
+    private var currentPipAspect = 16f / 9f
+    private var lastCrashReport by mutableStateOf<String?>(null)
 
     private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -118,6 +127,7 @@ class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        lastCrashReport = HackerTubeApp.readLastCrash(filesDir)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -125,13 +135,15 @@ class MainActivity : ComponentActivity() {
         }
         handleIncomingIntent(intent)
 
-        // Dynamically update auto-enter PiP params so paused/audio-only/disabled states never shrink into PiP.
+        // Dynamically update auto-enter PiP params and video aspect ratio.
         lifecycleScope.launch {
             combine(playerController.state, settingsStore.settingsFlow) { pState, prefs ->
-                prefs.autoEnterPip && pState.isPlaying && !pState.audioOnly && pState.currentVid != null
-            }.collect { enabled ->
+                val enabled = prefs.autoEnterPip && pState.isPlaying && !pState.audioOnly && pState.currentVid != null
+                enabled to pState.videoAspectRatio
+            }.collect { (enabled, ratio) ->
                 canAutoEnterPip = enabled
-                updatePipParams(enabled)
+                currentPipAspect = ratio
+                updatePipParams(enabled, ratio)
             }
         }
 
@@ -156,6 +168,39 @@ class MainActivity : ComponentActivity() {
                     onEnterPip = { enterVideoPip() },
                     settings = settings
                 )
+                lastCrashReport?.let { report ->
+                    AlertDialog(
+                        onDismissRequest = {
+                            HackerTubeApp.clearLastCrash(filesDir)
+                            lastCrashReport = null
+                        },
+                        title = { Text("Previous crash detected") },
+                        text = { Text("HackerTube saved the last crash log locally so you can copy or report it on GitHub.") },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    getSystemService(ClipboardManager::class.java)
+                                        ?.setPrimaryClip(ClipData.newPlainText("HackerTube Crash Log", report))
+                                    try {
+                                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("${DeveloperInfo.REPO_URL}/issues/new")))
+                                    } catch (_: Exception) {
+                                    }
+                                    HackerTubeApp.clearLastCrash(filesDir)
+                                    lastCrashReport = null
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = LocalHtColors.current.accent)
+                            ) { Text("Copy & Report") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                getSystemService(ClipboardManager::class.java)
+                                    ?.setPrimaryClip(ClipData.newPlainText("HackerTube Crash Log", report))
+                                HackerTubeApp.clearLastCrash(filesDir)
+                                lastCrashReport = null
+                            }) { Text("Copy & Dismiss") }
+                        }
+                    )
+                }
             }
         }
     }
@@ -176,24 +221,35 @@ class MainActivity : ComponentActivity() {
         extractor.extractVideoId(data)?.let { vid -> deepLinkVideoId = vid }
     }
 
-    private fun buildPipParams(autoEnter: Boolean): PictureInPictureParams =
-        PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
+    private fun buildPipParams(autoEnter: Boolean, aspectRatio: Float): PictureInPictureParams {
+        val clamped = org.hackertube.android.util.clampPipAspectRatio(
+            (aspectRatio * 1000f).toInt().coerceAtLeast(1),
+            1000
+        )
+        return PictureInPictureParams.Builder()
+            .setAspectRatio(Rational((clamped * 1000f).toInt(), 1000))
             .apply {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     setAutoEnterEnabled(autoEnter)
                 }
             }
             .build()
+    }
 
-    private fun updatePipParams(autoEnter: Boolean) {
+    private fun updatePipParams(autoEnter: Boolean, aspectRatio: Float) {
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
-        runCatching { setPictureInPictureParams(buildPipParams(autoEnter)) }
+        try {
+            setPictureInPictureParams(buildPipParams(autoEnter, aspectRatio))
+        } catch (_: Exception) {
+        }
     }
 
     private fun enterVideoPip() {
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
-        runCatching { enterPictureInPictureMode(buildPipParams(canAutoEnterPip)) }
+        try {
+            enterPictureInPictureMode(buildPipParams(canAutoEnterPip, currentPipAspect))
+        } catch (_: Exception) {
+        }
     }
 
     override fun onUserLeaveHint() {
@@ -240,6 +296,7 @@ private fun HackerTubeRoot(
     val libraryVm: LibraryViewModel = koinViewModel()
     val downloadsVm: DownloadsViewModel = koinViewModel()
     val settingsVm: SettingsViewModel = koinViewModel()
+    var homeScrollTick by remember { mutableIntStateOf(0) }
 
     val quickToast by homeVm.quickToast.collectAsState()
     LaunchedEffect(quickToast) {
@@ -294,10 +351,14 @@ private fun HackerTubeRoot(
                     NavigationRailItem(
                         selected = selected,
                         onClick = {
-                            navController.navigate(tab.route) {
-                                popUpTo("home") { saveState = true }
-                                launchSingleTop = true
-                                restoreState = true
+                            if (selected && tab.route == "home") {
+                                homeScrollTick++
+                            } else {
+                                navController.navigate(tab.route) {
+                                    popUpTo("home") { saveState = true }
+                                    launchSingleTop = true
+                                    restoreState = true
+                                }
                             }
                         },
                         icon = { Icon(tab.icon, contentDescription = tab.label, modifier = Modifier.size(22.dp)) },
@@ -346,6 +407,7 @@ private fun HackerTubeRoot(
                     if (!isInPipMode && !isWatch && playerState.currentVid != null) {
                         MiniPlayer(
                             playerState = playerState,
+                            progressFlow = playerController.progress,
                             onExpand = {
                                 playerState.currentVid?.let { vid ->
                                     navController.navigate("watch/${Uri.encode(vid)}")
@@ -362,10 +424,14 @@ private fun HackerTubeRoot(
                                 NavigationBarItem(
                                     selected = selected,
                                     onClick = {
-                                        navController.navigate(tab.route) {
-                                            popUpTo("home") { saveState = true }
-                                            launchSingleTop = true
-                                            restoreState = true
+                                        if (selected && tab.route == "home") {
+                                            homeScrollTick++
+                                        } else {
+                                            navController.navigate(tab.route) {
+                                                popUpTo("home") { saveState = true }
+                                                launchSingleTop = true
+                                                restoreState = true
+                                            }
                                         }
                                     },
                                     icon = { Icon(tab.icon, contentDescription = tab.label, modifier = Modifier.size(22.dp)) },
@@ -438,7 +504,7 @@ private fun HackerTubeRoot(
                     }
                 ) {
                     composable("home") {
-                        HomeScreen(homeVm, gridColumns, onOpenVideo = { vid -> navController.navigate("watch/${Uri.encode(vid)}") })
+                        HomeScreen(homeVm, gridColumns, scrollToTopTick = homeScrollTick, onOpenVideo = { vid -> navController.navigate("watch/${Uri.encode(vid)}") })
                     }
                     composable("categories") {
                         CategoriesScreen(
@@ -537,6 +603,7 @@ private fun HackerTubeRoot(
                             vid = vid,
                             playlistSlug = pl,
                             vm = watchVm,
+                            isExpanded = widthClass == WindowWidthSizeClass.Expanded,
                             isInPipMode = isInPipMode,
                             onShowMessage = showMessage,
                             onOpenVideo = { nextVid -> navController.navigate("watch/${Uri.encode(nextVid)}") },

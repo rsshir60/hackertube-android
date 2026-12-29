@@ -1,6 +1,7 @@
 package org.hackertube.data.settings
 
 import android.content.Context
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -23,7 +24,10 @@ import org.hackertube.sponsorblock.SponsorBlockClient
 import org.hackertube.sponsorblock.SponsorCategory
 import java.io.IOException
 
-private val Context.dataStore by preferencesDataStore(name = "hackertube_settings")
+private val Context.dataStore by preferencesDataStore(
+    name = "hackertube_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,

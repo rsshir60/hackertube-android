@@ -1,7 +1,11 @@
 package org.hackertube.data
 
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.hackertube.data.backup.BackupPlaylistDto
 import org.hackertube.data.backup.HackerTubeBackupDto
 import org.hackertube.data.model.VideoFilter
@@ -12,10 +16,14 @@ import org.hackertube.data.remote.ApiHnStatsDto
 import org.hackertube.data.remote.ApiVideoDto
 import org.hackertube.data.remote.ArchiveHnDto
 import org.hackertube.data.remote.ArchiveVideoDto
+import org.hackertube.data.remote.HackerTubeApiClient
 import org.hackertube.data.remote.toEntity
+import org.hackertube.data.sync.SeedImporter
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 class DataLayerLogicTest {
     @Test
@@ -108,5 +116,87 @@ class DataLayerLogicTest {
         assertEquals(backup.likes, restored.likes)
         assertEquals(backup.resumeMs, restored.resumeMs)
         assertEquals(backup.playlists, restored.playlists)
+    }
+
+    @Test
+    fun everySortIncludesVidTieBreakerAndSeenSubquery() {
+        for (sort in VideoSort.entries) {
+            val (sql, _) = buildHackerTubeQuery(
+                filter = VideoFilter(sort = sort),
+                hideNews = true,
+                seed = if (sort == VideoSort.BEST) 42 else 0,
+                excludeSeenFromDb = true
+            )
+            assertTrue("Missing vid tie-breaker for $sort: $sql", sql.contains(", vid ASC LIMIT ? OFFSET ?"))
+            assertTrue("Missing seen subquery for $sort: $sql", sql.contains("vid NOT IN (SELECT vid FROM library_state WHERE seen = 1)"))
+        }
+        val (unseededSql, _) = buildHackerTubeQuery(filter = VideoFilter(sort = VideoSort.BEST), hideNews = false, seed = 0)
+        assertTrue(unseededSql.contains(", vid ASC LIMIT ? OFFSET ?"))
+    }
+
+    @Test
+    fun ftsQueryPreservesSingleCharTechTokens() {
+        assertEquals("c AND compiler*", toFtsQuery("C++ compiler"))
+        assertEquals("r AND stats*", toFtsQuery("R stats"))
+        assertEquals("c", toFtsQuery("C"))
+        assertEquals("", toFtsQuery("x"))
+    }
+
+    @Test
+    fun backupDtoAcceptsV1PayloadAndRoundTripsV2Fields() {
+        val codec = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+        val v1Raw = """{"version":1,"likes":["jbkSRLYSojo"],"dislikes":[],"later":["fNk_zzaMoSs"],"seen":["jbkSRLYSojo"]}"""
+        val fromV1 = codec.decodeFromString<HackerTubeBackupDto>(v1Raw)
+        assertEquals(listOf("jbkSRLYSojo"), fromV1.likes)
+        assertTrue(fromV1.watchLaterAt.isEmpty())
+        assertTrue(fromV1.recentSearches.isEmpty())
+
+        val v2 = HackerTubeBackupDto(
+            version = 2,
+            likes = listOf("jbkSRLYSojo"),
+            watchLaterAt = mapOf("fNk_zzaMoSs" to 1000L),
+            lastWatchedAt = mapOf("jbkSRLYSojo" to 2000L),
+            durationMs = mapOf("jbkSRLYSojo" to 600_000L),
+            recentSearches = listOf("compilers", "linear algebra")
+        )
+        val restored = codec.decodeFromString<HackerTubeBackupDto>(codec.encodeToString(v2))
+        assertEquals(v2.watchLaterAt, restored.watchLaterAt)
+        assertEquals(v2.lastWatchedAt, restored.lastWatchedAt)
+        assertEquals(v2.durationMs, restored.durationMs)
+        assertEquals(v2.recentSearches, restored.recentSearches)
+    }
+
+    @Test
+    fun seedImporterSkipsMalformedArchiveJsonlLine() {
+        val codec = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
+        assertNull(SeedImporter.decodeArchiveVideo(codec, "{broken json"))
+        val valid = SeedImporter.decodeArchiveVideo(codec, """{"vid":"jbkSRLYSojo","title":"Best stats"}""")
+        assertEquals("jbkSRLYSojo", valid?.vid)
+    }
+
+    @Test
+    fun apiClientSurfacesHttp500ErrorsAndDecodesStats() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"videos":6454,"comments":39834,"recommenders":17500,"first_year":"2007","last_year":"2026","areas":16,"categories":150}"""
+                )
+            )
+            server.enqueue(MockResponse().setResponseCode(500).setBody("boom"))
+            server.start()
+
+            val api = HackerTubeApiClient(OkHttpClient(), baseUrlProvider = { server.url("/").toString() })
+            val stats = api.getStats()
+            assertEquals(6454, stats.videos)
+            assertEquals(150, stats.categories)
+
+            var threw = false
+            try {
+                api.getStats()
+            } catch (e: IOException) {
+                threw = e.message?.contains("HTTP 500") == true
+            }
+            assertTrue(threw)
+        }
     }
 }

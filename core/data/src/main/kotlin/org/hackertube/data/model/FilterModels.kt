@@ -70,7 +70,8 @@ fun buildHackerTubeQuery(
     seed: Int = 0,
     limit: Int = 36,
     offset: Int = 0,
-    currentYear: Int = Year.now().value
+    currentYear: Int = Year.now().value,
+    excludeSeenFromDb: Boolean = false
 ): Pair<String, Array<Any>> {
     val where = mutableListOf<String>()
     val args = mutableListOf<Any>()
@@ -112,7 +113,9 @@ fun buildHackerTubeQuery(
     if (filter.evergreenOnly) {
         where += "shelfLife = 'evergreen'"
     }
-    if (excludeSeen.isNotEmpty()) {
+    if (excludeSeenFromDb) {
+        where += "vid NOT IN (SELECT vid FROM library_state WHERE seen = 1)"
+    } else if (excludeSeen.isNotEmpty()) {
         val capped = excludeSeen.take(150)
         where += "vid NOT IN (${capped.joinToString(",") { "?" }})"
         args.addAll(capped)
@@ -122,16 +125,16 @@ fun buildHackerTubeQuery(
     val orderSql = when (filter.sort) {
         VideoSort.BEST -> if (seed != 0) {
             // Deterministic seeded home shuffle weighted toward high-HN-score videos.
-            "ORDER BY ((rowid * 2654435761 + ?) & 65535) / 65536.0 * (hnScore + 1.0) DESC"
+            "ORDER BY ((rowid * 2654435761 + ?) & 65535) / 65536.0 * (hnScore + 1.0) DESC, vid ASC"
         } else {
-            "ORDER BY hnScore DESC, hnRecommenders DESC"
+            "ORDER BY hnScore DESC, hnRecommenders DESC, vid ASC"
         }
-        VideoSort.RECENT -> "ORDER BY hnLastRec DESC, hnScore DESC"
-        VideoSort.DATE -> "ORDER BY published DESC, hnFirstYear DESC"
-        VideoSort.OLD -> "ORDER BY CASE WHEN publishedYear > 0 THEN publishedYear WHEN hnFirstYear > 0 THEN hnFirstYear ELSE 9999 END ASC, hnScore DESC"
-        VideoSort.VIEWS -> "ORDER BY views DESC, hnScore DESC"
-        VideoSort.LIKED -> "ORDER BY CASE WHEN views > 0 THEN CAST(likes AS REAL) / views ELSE 0.0 END DESC, hnScore DESC"
-        VideoSort.HN -> "ORDER BY hnRecommenders DESC, hnStrongRecs DESC, hnScore DESC"
+        VideoSort.RECENT -> "ORDER BY hnLastRec DESC, hnScore DESC, vid ASC"
+        VideoSort.DATE -> "ORDER BY published DESC, hnFirstYear DESC, vid ASC"
+        VideoSort.OLD -> "ORDER BY CASE WHEN publishedYear > 0 THEN publishedYear WHEN hnFirstYear > 0 THEN hnFirstYear ELSE 9999 END ASC, hnScore DESC, vid ASC"
+        VideoSort.VIEWS -> "ORDER BY views DESC, hnScore DESC, vid ASC"
+        VideoSort.LIKED -> "ORDER BY CASE WHEN views > 0 THEN CAST(likes AS REAL) / views ELSE 0.0 END DESC, hnScore DESC, vid ASC"
+        VideoSort.HN -> "ORDER BY hnRecommenders DESC, hnStrongRecs DESC, hnScore DESC, vid ASC"
     }
     if (filter.sort == VideoSort.BEST && seed != 0) {
         args += seed.toLong()
@@ -146,7 +149,12 @@ fun toFtsQuery(raw: String): String {
         .replace(Regex("[^A-Za-z0-9_ ]"), " ")
         .split(Regex("\\s+"))
         .map { it.lowercase(Locale.ROOT) }
-        .filter { it.length >= 2 }
+        .filter { it.isNotEmpty() }
     if (tokens.isEmpty()) return ""
-    return tokens.joinToString(" AND ") { "$it*" }
+    val hasMultiChar = tokens.any { it.length >= 2 }
+    return if (hasMultiChar) {
+        tokens.joinToString(" AND ") { if (it.length >= 2) "$it*" else it }
+    } else {
+        tokens.filter { it == "c" || it == "r" || it == "d" || it == "j" }.joinToString(" AND ")
+    }
 }

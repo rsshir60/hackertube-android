@@ -1,6 +1,7 @@
 package org.hackertube.android.di
 
 import androidx.work.WorkManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -56,10 +57,13 @@ val coreModule = module {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val poTokenRef = AtomicReference("")
         scope.launch {
-            runCatching {
+            try {
                 settings.settingsFlow.collect { s ->
                     poTokenRef.set(s.poTokenHelperUrl)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
             }
         }
         HttpPoTokenProvider(
@@ -80,10 +84,13 @@ val coreModule = module {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val baseUrlRef = AtomicReference("https://hackertube.org")
         scope.launch {
-            runCatching {
+            try {
                 settings.settingsFlow.collect { s ->
                     baseUrlRef.set(s.hackerTubeBaseUrl.ifBlank { "https://hackertube.org" })
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
             }
         }
         HackerTubeApiClient(

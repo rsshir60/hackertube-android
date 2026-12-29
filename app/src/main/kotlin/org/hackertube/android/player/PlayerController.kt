@@ -11,6 +11,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.session.MediaController
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.hackertube.android.util.clampPipAspectRatio
 import org.hackertube.data.db.DownloadDao
 import org.hackertube.data.repository.CatalogRepository
 import org.hackertube.data.repository.LibraryRepository
@@ -49,6 +51,12 @@ data class ActiveQueueItem(
     val thumbnailUrl: String
 )
 
+data class PlaybackProgress(
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val bufferedMs: Long = 0L
+)
+
 data class PlayerUiState(
     val currentVid: String? = null,
     val title: String = "",
@@ -58,9 +66,7 @@ data class PlayerUiState(
     val isBuffering: Boolean = false,
     val isPlayingOffline: Boolean = false,
     val audioOnly: Boolean = false,
-    val positionMs: Long = 0L,
-    val durationMs: Long = 0L,
-    val bufferedMs: Long = 0L,
+    val videoAspectRatio: Float = 16f / 9f,
     val playbackSpeed: Float = 1.0f,
     val selectedQualityLabel: String = "Auto",
     val activeSubtitleTag: String? = null,
@@ -109,6 +115,10 @@ class PlayerController(
     private val _state = MutableStateFlow(PlayerUiState())
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
 
+    // Separate high-frequency flow so 200ms ticks only recompose seekbar/time/mini-bar.
+    private val _progress = MutableStateFlow(PlaybackProgress())
+    val progress: StateFlow<PlaybackProgress> = _progress.asStateFlow()
+
     val playerOrNull: Player?
         get() = mediaController
 
@@ -123,7 +133,11 @@ class PlayerController(
             val future = MediaController.Builder(context, token).buildAsync()
             controllerFuture = future
             future.addListener({
-                val ctrl = runCatching { future.get() }.getOrNull()
+                val ctrl = try {
+                    future.get()
+                } catch (_: Exception) {
+                    null
+                }
                 if (ctrl == null) {
                     controllerFuture = null
                     return@addListener
@@ -151,12 +165,21 @@ class PlayerController(
             _state.value = _state.value.copy(isBuffering = buffering)
             if (playbackState == Player.STATE_READY) {
                 recoveryAttempts = 0
-                _state.value = _state.value.copy(
-                    durationMs = mediaController?.duration?.coerceAtLeast(0L) ?: 0L,
-                    error = null
-                )
+                val dur = mediaController?.duration?.coerceAtLeast(0L) ?: 0L
+                val nextProg = _progress.value.copy(durationMs = dur)
+                if (nextProg != _progress.value) _progress.value = nextProg
+                if (_state.value.error != null) _state.value = _state.value.copy(error = null)
             } else if (playbackState == Player.STATE_ENDED) {
                 playNextInQueue()
+            }
+        }
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (videoSize.width > 0 && videoSize.height > 0) {
+                val ratio = clampPipAspectRatio(videoSize.width, videoSize.height)
+                if (kotlin.math.abs(_state.value.videoAspectRatio - ratio) > 0.01f) {
+                    _state.value = _state.value.copy(videoAspectRatio = ratio)
+                }
             }
         }
 
@@ -355,9 +378,11 @@ class PlayerController(
         val offline = downloadDao.getCompletedForVideo(vid)
         val offlineUri = offline?.localUri?.let(Uri::parse)
         val offlineReadable = offlineUri != null && withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 context.contentResolver.openAssetFileDescriptor(offlineUri, "r")?.use { true } ?: false
-            }.getOrDefault(false)
+            } catch (_: Exception) {
+                false
+            }
         }
         if (_state.value.currentVid != vid) return
         if (offline != null && offlineUri != null && offlineReadable) {
@@ -700,8 +725,9 @@ class PlayerController(
     }
 
     fun seekTo(positionMs: Long) {
-        mediaController?.seekTo(positionMs.coerceAtLeast(0L))
-        _state.value = _state.value.copy(positionMs = positionMs.coerceAtLeast(0L))
+        val clamped = positionMs.coerceAtLeast(0L)
+        mediaController?.seekTo(clamped)
+        _progress.value = _progress.value.copy(positionMs = clamped)
     }
 
     fun seekBy(deltaMs: Long) {
@@ -829,6 +855,21 @@ class PlayerController(
         }
     }
 
+    fun playPreviousInQueue() {
+        val pos = mediaController?.currentPosition ?: _progress.value.positionMs
+        if (pos > 4_000L) {
+            seekTo(0L)
+            return
+        }
+        val q = _state.value.queue
+        val prev = _state.value.queueIndex - 1
+        if (prev in q.indices) {
+            playQueue(q, prev, _state.value.audioOnly)
+        } else {
+            seekTo(0L)
+        }
+    }
+
     fun dismissMiniPlayer() {
         persistResume()
         loadJob?.cancel()
@@ -842,6 +883,7 @@ class PlayerController(
         activeAudioTrack = null
         mediaController?.stop()
         mediaController?.clearMediaItems()
+        _progress.value = PlaybackProgress()
         _state.value = PlayerUiState()
     }
 
@@ -854,7 +896,8 @@ class PlayerController(
                     val pos = ctrl.currentPosition.coerceAtLeast(0L)
                     val dur = ctrl.duration.coerceAtLeast(0L)
                     val buf = ctrl.bufferedPosition.coerceAtLeast(0L)
-                    _state.value = _state.value.copy(positionMs = pos, durationMs = dur, bufferedMs = buf)
+                    val nextProg = PlaybackProgress(pos, dur, buf)
+                    if (nextProg != _progress.value) _progress.value = nextProg
 
                     if (ctrl.isPlaying) {
                         val settings = settingsStore.current()

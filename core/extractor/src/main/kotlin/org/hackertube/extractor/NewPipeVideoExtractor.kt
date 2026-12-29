@@ -15,9 +15,12 @@ import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.comments.CommentsInfo
+import org.schabi.newpipe.extractor.exceptions.AgeRestrictedContentException
 import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
 import org.schabi.newpipe.extractor.exceptions.ExtractionException
+import org.schabi.newpipe.extractor.exceptions.GeographicRestrictionException
 import org.schabi.newpipe.extractor.exceptions.ParsingException
+import org.schabi.newpipe.extractor.exceptions.PrivateContentException
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
@@ -57,6 +60,7 @@ class HttpPoTokenProvider(
 ) : PoTokenProvider {
     private data class CacheEntry(val result: PoTokenResult, val expiresAtMs: Long)
     private val tokenCache = ConcurrentHashMap<String, CacheEntry>()
+    private val endpointCooldownUntil = ConcurrentHashMap<String, Long>()
 
     override fun getWebClientPoToken(videoId: String): PoTokenResult? {
         val endpoint = endpointProvider().trim().trimEnd('/')
@@ -67,29 +71,47 @@ class HttpPoTokenProvider(
             if (now < entry.expiresAtMs) return entry.result
             tokenCache.remove(cacheKey, entry)
         }
+        val cooldown = endpointCooldownUntil[endpoint] ?: 0L
+        if (now < cooldown) return null
+
         return try {
             val url = endpoint.toHttpUrlOrNull()?.newBuilder()
                 ?.addPathSegment("get_pot")
                 ?.addQueryParameter("videoId", videoId)
-                ?.build() ?: return null
+                ?.build() ?: run {
+                endpointCooldownUntil[endpoint] = now + NEGATIVE_BACKOFF_MS
+                return null
+            }
             val req = Request.Builder().url(url).header("Accept", "application/json").build()
             httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
+                if (!resp.isSuccessful) {
+                    endpointCooldownUntil[endpoint] = System.currentTimeMillis() + NEGATIVE_BACKOFF_MS
+                    return null
+                }
                 val body = resp.body.string()
-                if (body.isBlank()) return null
+                if (body.isBlank()) {
+                    endpointCooldownUntil[endpoint] = System.currentTimeMillis() + NEGATIVE_BACKOFF_MS
+                    return null
+                }
                 val dto = json.decodeFromString<RemotePoTokenDto>(body)
                 val pot = dto.playerRequestPoToken.ifBlank { dto.poToken }
                 val streamPot = dto.streamingDataPoToken.ifBlank { pot }
-                if (dto.visitorData.isBlank() || pot.isBlank()) return null
+                if (dto.visitorData.isBlank() || pot.isBlank()) {
+                    endpointCooldownUntil[endpoint] = System.currentTimeMillis() + NEGATIVE_BACKOFF_MS
+                    return null
+                }
+                endpointCooldownUntil.remove(endpoint)
                 val result = PoTokenResult(dto.visitorData, pot, streamPot)
                 if (tokenCache.size >= MAX_CACHE_ENTRIES) {
-                    tokenCache.entries.removeIf { it.value.expiresAtMs <= now }
+                    val checkNow = System.currentTimeMillis()
+                    tokenCache.entries.removeIf { it.value.expiresAtMs <= checkNow }
                     if (tokenCache.size >= MAX_CACHE_ENTRIES) tokenCache.clear()
                 }
-                tokenCache[cacheKey] = CacheEntry(result, now + ExtractedStreamInfo.STREAM_TTL_MS)
+                tokenCache[cacheKey] = CacheEntry(result, System.currentTimeMillis() + ExtractedStreamInfo.STREAM_TTL_MS)
                 result
             }
         } catch (_: Exception) {
+            endpointCooldownUntil[endpoint] = System.currentTimeMillis() + NEGATIVE_BACKOFF_MS
             null
         }
     }
@@ -107,10 +129,20 @@ class HttpPoTokenProvider(
         }
     }
 
-    fun clear() = tokenCache.clear()
+    fun invalidate(videoId: String) {
+        if (videoId.isBlank()) return
+        val suffix = "|$videoId"
+        tokenCache.keys.removeIf { it.endsWith(suffix) }
+    }
+
+    fun clear() {
+        tokenCache.clear()
+        endpointCooldownUntil.clear()
+    }
 
     private companion object {
         const val MAX_CACHE_ENTRIES = 64
+        const val NEGATIVE_BACKOFF_MS = 60_000L
     }
 }
 
@@ -156,6 +188,7 @@ class NewPipeVideoExtractor(
                 }
             } else {
                 streamCache.remove(normalizedId)
+                poTokenProvider?.invalidate(normalizedId)
             }
 
             ensureInitialized()
@@ -177,15 +210,31 @@ class NewPipeVideoExtractor(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: ReCaptchaException) {
+                    poTokenProvider?.invalidate(normalizedId)
                     return@withContext ExtractionResult.CaptchaRequired(e.url?.takeIf { it.isNotBlank() } ?: url)
+                } catch (e: AgeRestrictedContentException) {
+                    return@withContext ExtractionResult.Unavailable(
+                        "This video is age-restricted on YouTube. Sign in via verification cookies in Settings to try watching."
+                    )
+                } catch (e: GeographicRestrictionException) {
+                    return@withContext ExtractionResult.Unavailable(
+                        "This video is region-restricted in your country on YouTube."
+                    )
+                } catch (e: PrivateContentException) {
+                    return@withContext ExtractionResult.Unavailable(
+                        "This video is private and cannot be played."
+                    )
                 } catch (e: ContentNotAvailableException) {
-                    return@withContext ExtractionResult.Unavailable(e.message ?: "Video unavailable")
+                    return@withContext ExtractionResult.Unavailable(
+                        e.message?.takeIf { it.isNotBlank() } ?: "This video is unavailable on YouTube."
+                    )
                 } catch (e: IOException) {
                     lastError = e
                     if (attempt == 0) delay(500L)
                 } catch (e: ExtractionException) {
                     lastError = e
                     val lower = e.message.orEmpty().lowercase(Locale.ROOT)
+                    if ("403" in lower) poTokenProvider?.invalidate(normalizedId)
                     if ("429" in lower || "bot" in lower || "sign in" in lower || "private" in lower || "confirm your age" in lower) {
                         break
                     }
@@ -267,6 +316,52 @@ class NewPipeVideoExtractor(
         }
     }
 
+    override suspend fun fetchCommentReplies(
+        videoId: String,
+        repliesPage: Page
+    ): ExtractionResult<CommentsPage> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val normalizedId = extractVideoId(videoId) ?: videoId.trim()
+        val url = canonicalWatchUrl(normalizedId)
+        try {
+            val prev = synchronized(commentsExtractors) { commentsExtractors[normalizedId] }
+            val page = try {
+                if (prev != null) {
+                    CommentsInfo.getMoreItems(ServiceList.YouTube, prev, repliesPage)
+                } else {
+                    CommentsInfo.getMoreItems(ServiceList.YouTube, url, repliesPage)
+                }
+            } catch (_: ParsingException) {
+                // Mitigates NewPipeExtractor #1558: reply continuation parse failure must not crash thread.
+                return@withContext ExtractionResult.Success(
+                    CommentsPage(
+                        comments = emptyList(),
+                        nextPage = null,
+                        warningMessage = "Replies unavailable right now"
+                    )
+                )
+            }
+            val items = page.items.mapNotNull { runCatching { mapComment(it) }.getOrNull() }
+            ExtractionResult.Success(CommentsPage(comments = items, nextPage = page.nextPage))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ReCaptchaException) {
+            ExtractionResult.CaptchaRequired(e.url?.takeIf { it.isNotBlank() } ?: url)
+        } catch (e: ParsingException) {
+            ExtractionResult.Success(
+                CommentsPage(
+                    comments = emptyList(),
+                    nextPage = null,
+                    warningMessage = "Replies unavailable right now"
+                )
+            )
+        } catch (e: IOException) {
+            ExtractionResult.NetworkError(e.message ?: "Network error loading replies", e)
+        } catch (e: Exception) {
+            ExtractionResult.Unavailable(e.message ?: "Replies unavailable")
+        }
+    }
+
     override suspend fun searchYouTube(
         query: String,
         nextPage: Page?
@@ -312,6 +407,7 @@ class NewPipeVideoExtractor(
     override fun invalidate(videoId: String) {
         val id = extractVideoId(videoId) ?: videoId
         streamCache.remove(id)
+        poTokenProvider?.invalidate(id)
         synchronized(commentsExtractors) { commentsExtractors.remove(id) }
     }
 
@@ -669,7 +765,8 @@ class NewPipeVideoExtractor(
             isPinned = c.isPinned,
             isChannelOwner = c.isChannelOwner,
             isHeartedByUploader = c.isHeartedByUploader,
-            isEdited = runCatching { c.isEdited }.getOrDefault(false)
+            isEdited = runCatching { c.isEdited }.getOrDefault(false),
+            repliesPage = runCatching { c.replies }.getOrNull()
         )
     }
 

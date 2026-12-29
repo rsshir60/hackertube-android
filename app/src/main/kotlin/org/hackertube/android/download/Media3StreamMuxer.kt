@@ -49,9 +49,9 @@ object Media3StreamMuxer {
             muxer.stop()
             succeeded = true
         } finally {
-            runCatching { muxer?.release() }
-            runCatching { videoExtractor.release() }
-            runCatching { audioExtractor.release() }
+            try { muxer?.release() } catch (_: Exception) {}
+            try { videoExtractor.release() } catch (_: Exception) {}
+            try { audioExtractor.release() } catch (_: Exception) {}
             if (!succeeded && outputFile.exists()) {
                 outputFile.delete()
             }
@@ -72,9 +72,11 @@ object Media3StreamMuxer {
         outputTrack: Int,
         format: MediaFormat
     ): Int {
-        val maxSize = runCatching { format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) }
-            .getOrDefault(1 * 1024 * 1024)
-            .coerceIn(256 * 1024, 16 * 1024 * 1024)
+        val maxSize = try {
+            format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
+        } catch (_: Exception) {
+            1 * 1024 * 1024
+        }.coerceIn(256 * 1024, 16 * 1024 * 1024)
         var buffer = ByteBuffer.allocateDirect(maxSize)
         val info = MediaCodec.BufferInfo()
         var lastPtsUs = -1L

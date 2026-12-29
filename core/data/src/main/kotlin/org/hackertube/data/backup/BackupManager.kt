@@ -6,6 +6,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.hackertube.data.db.HackerTubeDatabase
 import org.hackertube.data.db.LibraryStateEntity
+import org.hackertube.data.db.RecentSearchEntity
 import org.hackertube.data.db.UserPlaylistEntity
 import org.hackertube.data.db.UserPlaylistItemEntity
 
@@ -18,18 +19,22 @@ data class BackupPlaylistDto(
 
 /**
  * Compatible with hackertube.org web localStorage keys (likes, dislikes, later, seen)
- * plus resume positions and custom user playlists.
+ * plus resume positions, timestamps, recent searches, and custom user playlists.
  */
 @Serializable
 data class HackerTubeBackupDto(
-    val version: Int = 1,
+    val version: Int = 2,
     val exportedAt: Long = System.currentTimeMillis(),
     val likes: List<String> = emptyList(),
     val dislikes: List<String> = emptyList(),
     val later: List<String> = emptyList(),
     val seen: List<String> = emptyList(),
     val resumeMs: Map<String, Long> = emptyMap(),
-    val playlists: List<BackupPlaylistDto> = emptyList()
+    val playlists: List<BackupPlaylistDto> = emptyList(),
+    val watchLaterAt: Map<String, Long> = emptyMap(),
+    val lastWatchedAt: Map<String, Long> = emptyMap(),
+    val durationMs: Map<String, Long> = emptyMap(),
+    val recentSearches: List<String> = emptyList()
 )
 
 class BackupManager(
@@ -46,13 +51,19 @@ class BackupManager(
                     vids = database.userPlaylistDao().getItems(pl.id).map { it.vid }
                 )
             }
+            val searches = database.recentSearchDao().getAll().map { it.query }
             HackerTubeBackupDto(
+                version = CURRENT_VERSION,
                 likes = states.filter { it.liked }.map { it.vid },
                 dislikes = states.filter { it.disliked }.map { it.vid },
                 later = states.filter { it.watchLater }.sortedBy { it.watchLaterAt }.map { it.vid },
                 seen = states.filter { it.seen }.sortedByDescending { it.lastWatchedAt }.map { it.vid },
                 resumeMs = states.filter { it.resumePositionMs > 0L }.associate { it.vid to it.resumePositionMs },
-                playlists = pls
+                playlists = pls,
+                watchLaterAt = states.filter { it.watchLater && it.watchLaterAt > 0L }.associate { it.vid to it.watchLaterAt },
+                lastWatchedAt = states.filter { it.lastWatchedAt > 0L }.associate { it.vid to it.lastWatchedAt },
+                durationMs = states.filter { it.durationMs > 0L }.associate { it.vid to it.durationMs },
+                recentSearches = searches
             )
         }
         return json.encodeToString(dto)
@@ -65,13 +76,19 @@ class BackupManager(
         val dislikesSet = dto.dislikes.filter { it.isNotBlank() }.toSet()
         val laterSet = dto.later.filter { it.isNotBlank() }.toCollection(LinkedHashSet())
         val seenSet = dto.seen.filter { it.isNotBlank() }.toSet()
-        val cleanResume = dto.resumeMs.filter { (k, v) -> k.isNotBlank() && v > 0L }
+        val cleanResume = dto.resumeMs
+            .filter { (k, v) -> k.isNotBlank() && v > 0L }
+            .mapValues { (_, v) -> v.coerceAtMost(MAX_DURATION_MS) }
+        val cleanDuration = dto.durationMs
+            .filter { (k, v) -> k.isNotBlank() && v > 0L }
+            .mapValues { (_, v) -> v.coerceAtMost(MAX_DURATION_MS) }
         val allVids = buildSet {
             addAll(likesSet)
             addAll(dislikesSet)
             addAll(laterSet)
             addAll(seenSet)
             addAll(cleanResume.keys)
+            addAll(dto.lastWatchedAt.keys.filter { it.isNotBlank() })
         }
         database.withTransaction {
             allVids.forEachIndexed { idx, vid ->
@@ -80,19 +97,27 @@ class BackupManager(
                 val disliked = !liked && (existing.disliked || vid in dislikesSet)
                 val watchLater = existing.watchLater || vid in laterSet
                 val resumePos = cleanResume[vid] ?: existing.resumePositionMs
+                val durMs = maxOf(existing.durationMs, cleanDuration[vid] ?: 0L)
                 val seen = existing.seen || vid in seenSet || vid in cleanResume
-                val lastWatchedAt = if (existing.lastWatchedAt == 0L && (vid in seenSet || vid in cleanResume)) {
-                    now + idx
-                } else {
-                    existing.lastWatchedAt
+                val importedLastWatched = dto.lastWatchedAt[vid]?.takeIf { it > 0L }
+                val lastWatchedAt = when {
+                    importedLastWatched != null -> maxOf(existing.lastWatchedAt, importedLastWatched)
+                    existing.lastWatchedAt == 0L && (vid in seenSet || vid in cleanResume) -> now + idx
+                    else -> existing.lastWatchedAt
+                }
+                val importedWatchLaterAt = dto.watchLaterAt[vid]?.takeIf { it > 0L }
+                val watchLaterAt = when {
+                    vid in laterSet && existing.watchLaterAt == 0L -> importedWatchLaterAt ?: (now + idx)
+                    else -> existing.watchLaterAt
                 }
                 database.libraryDao().upsert(
                     existing.copy(
                         liked = liked,
                         disliked = disliked,
                         watchLater = watchLater,
-                        watchLaterAt = if (vid in laterSet && existing.watchLaterAt == 0L) now + idx else existing.watchLaterAt,
+                        watchLaterAt = watchLaterAt,
                         lastWatchedAt = lastWatchedAt,
+                        durationMs = durMs,
                         seen = seen,
                         resumePositionMs = resumePos
                     )
@@ -124,7 +149,18 @@ class BackupManager(
                     }
                 }
             }
+            dto.recentSearches.asReversed().forEachIndexed { idx, q ->
+                val trimmed = q.trim()
+                if (trimmed.isNotEmpty()) {
+                    database.recentSearchDao().put(RecentSearchEntity(trimmed, now + idx))
+                }
+            }
         }
         return allVids.size
+    }
+
+    companion object {
+        const val CURRENT_VERSION = 2
+        const val MAX_DURATION_MS = 100L * 60L * 60L * 1000L
     }
 }

@@ -1,0 +1,61 @@
+name: Bug Report
+description: Report a crash, extraction error, playback issue, or download failure.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **HackerTube for Android**.
+        For security vulnerabilities, see [SECURITY.md](https://github.com/rsshir60/hackertube-android/blob/main/SECURITY.md) instead of filing a public issue.
+  - type: input
+    id: app_version
+    attributes:
+      label: App version
+      placeholder: e.g. v1.1.0
+    validations:
+      required: true
+  - type: input
+    id: device_android
+    attributes:
+      label: Device & Android version
+      placeholder: e.g. Pixel 8, Android 16 (API 36)
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Playback / Player / PiP
+        - Audio language / Subtitles
+        - Stream extraction / Captcha / PoToken
+        - Offline downloads / Muxing
+        - SponsorBlock / DeArrow / RYD
+        - Catalog search / Seed import / Sync
+        - UI / Navigation / Crash recovery
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. Open video ID ...
+        2. Tap ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Crash stack trace / logs (optional)
+      description: Paste output from the crash-recovery prompt (`last_crash.txt`) or `adb logcat`. Strip any personal cookies first.
+      render: text

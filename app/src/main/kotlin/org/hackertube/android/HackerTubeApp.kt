@@ -10,6 +10,7 @@ import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,6 +26,9 @@ import org.koin.android.ext.android.inject
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.context.startKoin
 import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.time.Instant
 
 class HackerTubeApp : Application(), SingletonImageLoader.Factory {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -35,6 +39,7 @@ class HackerTubeApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
+        installCrashRecorder()
         startKoin {
             androidContext(this@HackerTubeApp)
             modules(coreModule, viewModelModule)
@@ -43,13 +48,41 @@ class HackerTubeApp : Application(), SingletonImageLoader.Factory {
 
         // Apply saved custom YouTube cookies and unpack the bundled XZ catalog seed immediately.
         appScope.launch {
-            runCatching {
+            try {
                 val s = settingsStore.current()
                 if (s.customYouTubeCookies.isNotBlank() && cookieJar.customCookieHeader.isBlank()) {
                     cookieJar.customCookieHeader = s.customYouTubeCookies
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
             }
-            runCatching { catalogRepo.ensureSeeded() }
+            try {
+                catalogRepo.ensureSeeded()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun installCrashRecorder() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val sw = StringWriter()
+                PrintWriter(sw).use { throwable.printStackTrace(it) }
+                val report = buildString {
+                    appendLine("HackerTube v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+                    appendLine("Time: ${Instant.now()}")
+                    appendLine("Thread: ${thread.name}")
+                    appendLine()
+                    append(sw.toString().take(12_000))
+                }
+                File(filesDir, CRASH_LOG_FILE).writeText(report, Charsets.UTF_8)
+            } catch (_: Exception) {
+            }
+            previous?.uncaughtException(thread, throwable)
         }
     }
 
@@ -88,5 +121,20 @@ class HackerTubeApp : Application(), SingletonImageLoader.Factory {
         const val CH_PLAYBACK = "playback"
         const val CH_DOWNLOADS = "downloads"
         const val CH_SYNC = "sync"
+        const val CRASH_LOG_FILE = "last_crash.txt"
+
+        fun readLastCrash(filesDir: File): String? = try {
+            val f = File(filesDir, CRASH_LOG_FILE)
+            if (f.exists() && f.length() > 0L) f.readText(Charsets.UTF_8) else null
+        } catch (_: Exception) {
+            null
+        }
+
+        fun clearLastCrash(filesDir: File) {
+            try {
+                File(filesDir, CRASH_LOG_FILE).delete()
+            } catch (_: Exception) {
+            }
+        }
     }
 }

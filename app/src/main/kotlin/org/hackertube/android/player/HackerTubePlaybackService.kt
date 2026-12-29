@@ -2,6 +2,7 @@ package org.hackertube.android.player
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.os.Bundle
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -15,8 +16,20 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import org.hackertube.android.MainActivity
 import org.hackertube.android.util.isYouTubeHost
@@ -27,8 +40,45 @@ import org.koin.android.ext.android.inject
 @UnstableApi
 class HackerTubePlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val httpClient: OkHttpClient by inject()
     private val cookieJar: YouTubeCookieJar by inject()
+    private val playerController: PlayerController by inject()
+
+    private val sessionCallback = object : MediaSession.Callback {
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): MediaSession.ConnectionResult {
+            val base = super.onConnect(session, controller)
+            val cmds = base.availableSessionCommands.buildUpon()
+                .add(CMD_SEEK_BACK_10)
+                .add(CMD_SEEK_FWD_10)
+                .add(CMD_QUEUE_PREV)
+                .add(CMD_QUEUE_NEXT)
+                .build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(cmds)
+                .setAvailablePlayerCommands(base.availablePlayerCommands)
+                .build()
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle
+        ): ListenableFuture<SessionResult> {
+            when (customCommand.customAction) {
+                ACTION_SEEK_BACK_10 -> playerController.seekBy(-10_000L)
+                ACTION_SEEK_FWD_10 -> playerController.seekBy(10_000L)
+                ACTION_QUEUE_PREV -> playerController.playPreviousInQueue()
+                ACTION_QUEUE_NEXT -> playerController.playNextInQueue()
+                else -> return super.onCustomCommand(session, controller, customCommand, args)
+            }
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -111,9 +161,52 @@ class HackerTubePlaybackService : MediaSessionService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        mediaSession = MediaSession.Builder(this, player)
+        val session = MediaSession.Builder(this, player)
             .setSessionActivity(sessionActivity)
+            .setCallback(sessionCallback)
+            .setMediaButtonPreferences(buildNotificationButtons(hasQueue = false))
             .build()
+        mediaSession = session
+
+        serviceScope.launch {
+            playerController.state
+                .map { it.queue.size > 1 }
+                .distinctUntilChanged()
+                .collect { hasQueue ->
+                    mediaSession?.setMediaButtonPreferences(buildNotificationButtons(hasQueue))
+                }
+        }
+    }
+
+    private fun buildNotificationButtons(hasQueue: Boolean): List<CommandButton> = buildList {
+        if (hasQueue) {
+            add(
+                CommandButton.Builder(CommandButton.ICON_PREVIOUS)
+                    .setDisplayName("Previous")
+                    .setSessionCommand(CMD_QUEUE_PREV)
+                    .build()
+            )
+        }
+        add(
+            CommandButton.Builder(CommandButton.ICON_SKIP_BACK_10)
+                .setDisplayName("Rewind 10s")
+                .setSessionCommand(CMD_SEEK_BACK_10)
+                .build()
+        )
+        add(
+            CommandButton.Builder(CommandButton.ICON_SKIP_FORWARD_10)
+                .setDisplayName("Forward 10s")
+                .setSessionCommand(CMD_SEEK_FWD_10)
+                .build()
+        )
+        if (hasQueue) {
+            add(
+                CommandButton.Builder(CommandButton.ICON_NEXT)
+                    .setDisplayName("Next")
+                    .setSessionCommand(CMD_QUEUE_NEXT)
+                    .build()
+            )
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
@@ -128,6 +221,7 @@ class HackerTubePlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        serviceScope.cancel()
         mediaSession?.run {
             player.release()
             release()
@@ -139,5 +233,15 @@ class HackerTubePlaybackService : MediaSessionService() {
     companion object {
         const val EXTRA_AUDIO_URL = "hackertube_audio_url"
         const val EXTRA_AUDIO_MIME = "hackertube_audio_mime"
+
+        private const val ACTION_SEEK_BACK_10 = "org.hackertube.android.action.SEEK_BACK_10"
+        private const val ACTION_SEEK_FWD_10 = "org.hackertube.android.action.SEEK_FWD_10"
+        private const val ACTION_QUEUE_PREV = "org.hackertube.android.action.QUEUE_PREV"
+        private const val ACTION_QUEUE_NEXT = "org.hackertube.android.action.QUEUE_NEXT"
+
+        private val CMD_SEEK_BACK_10 = SessionCommand(ACTION_SEEK_BACK_10, Bundle.EMPTY)
+        private val CMD_SEEK_FWD_10 = SessionCommand(ACTION_SEEK_FWD_10, Bundle.EMPTY)
+        private val CMD_QUEUE_PREV = SessionCommand(ACTION_QUEUE_PREV, Bundle.EMPTY)
+        private val CMD_QUEUE_NEXT = SessionCommand(ACTION_QUEUE_NEXT, Bundle.EMPTY)
     }
 }

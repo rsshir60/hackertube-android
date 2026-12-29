@@ -1,0 +1,28 @@
+# Default line-ending normalization
+* text=auto eol=lf
+
+# Shell scripts, Gradle, Kotlin, Android XML, ProGuard, YAML, docs, JSON
+gradlew text eol=lf
+*.sh text eol=lf
+*.kt text eol=lf
+*.kts text eol=lf
+*.java text eol=lf
+*.xml text eol=lf
+*.pro text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.properties text eol=lf
+
+# Windows batch scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files
+*.jar binary
+*.xz binary
+*.png binary
+*.webp binary
+*.jpg binary
+*.jpeg binary

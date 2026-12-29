@@ -2,13 +2,38 @@ package org.hackertube.sponsorblock
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+private class EndpointCooldown {
+    val consecutiveFailures = AtomicInteger(0)
+    @Volatile var cooldownUntilMs: Long = 0L
+
+    fun isCoolingDown(nowMs: Long): Boolean = nowMs < cooldownUntilMs
+
+    fun recordSuccess() {
+        consecutiveFailures.set(0)
+        cooldownUntilMs = 0L
+    }
+
+    fun recordFailure(cooldownMs: Long = 60_000L) {
+        if (consecutiveFailures.incrementAndGet() >= 3) {
+            cooldownUntilMs = System.currentTimeMillis() + cooldownMs
+        }
+    }
+
+    fun setCooldown(delayMs: Long, minCooldownMs: Long = 60_000L) {
+        cooldownUntilMs = System.currentTimeMillis() + maxOf(delayMs, minCooldownMs)
+    }
+}
 
 @Serializable
 private data class RydResponseDto(
@@ -25,15 +50,23 @@ class ReturnYouTubeDislikeClient(
     private val baseUrl: String = "https://returnyoutubedislikeapi.com"
 ) {
     private data class CacheEntry(val value: ReturnYouTubeDislikeInfo, val expiresAtMs: Long)
-    private val cache = ConcurrentHashMap<String, CacheEntry>()
+    private val cache = object : LinkedHashMap<String, CacheEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean =
+            size > MAX_CACHE_ENTRIES
+    }
+    private val health = EndpointCooldown()
 
     suspend fun fetchVotes(videoId: String): ReturnYouTubeDislikeInfo? = withContext(Dispatchers.IO) {
         if (videoId.isBlank()) return@withContext null
         val now = System.currentTimeMillis()
-        cache[videoId]?.let { entry ->
-            if (now < entry.expiresAtMs) return@withContext entry.value
-            cache.remove(videoId, entry)
+        synchronized(cache) {
+            val entry = cache[videoId]
+            if (entry != null) {
+                if (now < entry.expiresAtMs) return@withContext entry.value
+                cache.remove(videoId)
+            }
         }
+        if (health.isCoolingDown(now)) return@withContext null
 
         val url = baseUrl.trim().trimEnd('/').toHttpUrlOrNull()?.newBuilder()
             ?.addPathSegment("votes")
@@ -46,31 +79,57 @@ class ReturnYouTubeDislikeClient(
             .header("User-Agent", "HackerTubeAndroid/1.0")
             .build()
 
-        try {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext null
-                val body = resp.body.string()
-                if (body.isBlank()) return@withContext null
-                val dto = json.decodeFromString<RydResponseDto>(body)
-                val info = ReturnYouTubeDislikeInfo(
-                    id = dto.id.ifBlank { videoId },
-                    likes = dto.likes.coerceAtLeast(0L),
-                    dislikes = dto.dislikes.coerceAtLeast(0L),
-                    rating = dto.rating.takeIf { it.isFinite() }?.coerceIn(0.0, 5.0) ?: 0.0,
-                    viewCount = dto.viewCount.coerceAtLeast(0L)
-                )
-                if (cache.size >= MAX_CACHE_ENTRIES) {
-                    cache.entries.removeIf { it.value.expiresAtMs <= now }
-                    if (cache.size >= MAX_CACHE_ENTRIES) cache.clear()
+        for (attempt in 0..1) {
+            try {
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.code == 429) {
+                        health.setCooldown(SponsorBlockClient.parseRetryAfterMs(resp.header("Retry-After")))
+                        return@withContext null
+                    }
+                    if (resp.code in 500..599) {
+                        if (attempt == 0) {
+                            delay(SponsorBlockClient.parseRetryAfterMs(resp.header("Retry-After")))
+                            return@use
+                        }
+                        health.recordFailure()
+                        return@withContext null
+                    }
+                    if (!resp.isSuccessful) return@withContext null
+                    health.recordSuccess()
+                    val body = resp.body.string()
+                    if (body.isBlank()) return@withContext null
+                    val dto = json.decodeFromString<RydResponseDto>(body)
+                    val info = ReturnYouTubeDislikeInfo(
+                        id = dto.id.ifBlank { videoId },
+                        likes = dto.likes.coerceAtLeast(0L),
+                        dislikes = dto.dislikes.coerceAtLeast(0L),
+                        rating = dto.rating.takeIf { it.isFinite() }?.coerceIn(0.0, 5.0) ?: 0.0,
+                        viewCount = dto.viewCount.coerceAtLeast(0L)
+                    )
+                    synchronized(cache) {
+                        cache[videoId] = CacheEntry(info, System.currentTimeMillis() + CACHE_TTL_MS)
+                    }
+                    return@withContext info
                 }
-                cache[videoId] = CacheEntry(info, now + CACHE_TTL_MS)
-                info
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: IOException) {
+                if (attempt == 0) {
+                    delay(250L)
+                } else {
+                    health.recordFailure()
+                    return@withContext null
+                }
+            } catch (_: Exception) {
+                return@withContext null
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
         }
+        null
+    }
+
+    fun clearCache() {
+        synchronized(cache) { cache.clear() }
+        health.recordSuccess()
     }
 
     private companion object {
@@ -107,7 +166,11 @@ class DeArrowClient(
     private val defaultBaseUrl: String = SponsorBlockClient.DEFAULT_BASE_URL
 ) {
     private data class CacheEntry(val value: DeArrowBranding, val expiresAtMs: Long)
-    private val cache = ConcurrentHashMap<String, CacheEntry>()
+    private val cache = object : LinkedHashMap<String, CacheEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean =
+            size > MAX_CACHE_ENTRIES
+    }
+    private val mirrorHealth = ConcurrentHashMap<String, EndpointCooldown>()
 
     suspend fun fetchBranding(
         videoId: String,
@@ -117,10 +180,15 @@ class DeArrowClient(
         val cleanBase = baseUrl.trim().trimEnd('/')
         val cacheKey = "$cleanBase|$videoId"
         val now = System.currentTimeMillis()
-        cache[cacheKey]?.let { entry ->
-            if (now < entry.expiresAtMs) return@withContext entry.value
-            cache.remove(cacheKey, entry)
+        synchronized(cache) {
+            val entry = cache[cacheKey]
+            if (entry != null) {
+                if (now < entry.expiresAtMs) return@withContext entry.value
+                cache.remove(cacheKey)
+            }
         }
+        val health = mirrorHealth.computeIfAbsent(cleanBase) { EndpointCooldown() }
+        if (health.isCoolingDown(now)) return@withContext null
 
         val prefix = SponsorBlockClient.sha256Prefix(videoId, 4)
         val url = cleanBase.toHttpUrlOrNull()?.newBuilder()
@@ -133,40 +201,66 @@ class DeArrowClient(
             .header("User-Agent", "HackerTubeAndroid/1.0")
             .build()
 
-        try {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext null
-                val body = resp.body.string()
-                if (body.isBlank()) return@withContext null
-                val map = json.decodeFromString<Map<String, DeArrowResponseDto>>(body)
-                val entry = map[videoId] ?: return@withContext null
-                val bestTitle = entry.titles
-                    .filter { !it.original && (it.locked || it.votes >= 0) && it.title.isNotBlank() }
-                    .maxByOrNull { (if (it.locked) 10000 else 0) + it.votes }
-                    ?.title
-                    ?.replace(">", "")
-                    ?.trim()
-                    ?.takeIf { it.isNotBlank() }
-                val bestThumbTime = entry.thumbnails
-                    .filter {
-                        val ts = it.timestamp
-                        !it.original && ts != null && ts.isFinite() && ts >= 0.0 && (it.locked || it.votes >= 0)
+        for (attempt in 0..1) {
+            try {
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.code == 429) {
+                        health.setCooldown(SponsorBlockClient.parseRetryAfterMs(resp.header("Retry-After")))
+                        return@withContext null
                     }
-                    .maxByOrNull { (if (it.locked) 10000 else 0) + it.votes }
-                    ?.timestamp
-                val result = DeArrowBranding(bestTitle, bestThumbTime, videoId)
-                if (cache.size >= MAX_CACHE_ENTRIES) {
-                    cache.entries.removeIf { it.value.expiresAtMs <= now }
-                    if (cache.size >= MAX_CACHE_ENTRIES) cache.clear()
+                    if (resp.code in 500..599) {
+                        if (attempt == 0) {
+                            delay(SponsorBlockClient.parseRetryAfterMs(resp.header("Retry-After")))
+                            return@use
+                        }
+                        health.recordFailure()
+                        return@withContext null
+                    }
+                    if (!resp.isSuccessful) return@withContext null
+                    health.recordSuccess()
+                    val body = resp.body.string()
+                    if (body.isBlank()) return@withContext null
+                    val map = json.decodeFromString<Map<String, DeArrowResponseDto>>(body)
+                    val entry = map[videoId] ?: return@withContext null
+                    val bestTitle = entry.titles
+                        .filter { !it.original && (it.locked || it.votes >= 0) && it.title.isNotBlank() }
+                        .maxByOrNull { (if (it.locked) 10000 else 0) + it.votes }
+                        ?.title
+                        ?.replace(">", "")
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                    val bestThumbTime = entry.thumbnails
+                        .filter {
+                            val ts = it.timestamp
+                            !it.original && ts != null && ts.isFinite() && ts >= 0.0 && (it.locked || it.votes >= 0)
+                        }
+                        .maxByOrNull { (if (it.locked) 10000 else 0) + it.votes }
+                        ?.timestamp
+                    val result = DeArrowBranding(bestTitle, bestThumbTime, videoId)
+                    synchronized(cache) {
+                        cache[cacheKey] = CacheEntry(result, System.currentTimeMillis() + CACHE_TTL_MS)
+                    }
+                    return@withContext result
                 }
-                cache[cacheKey] = CacheEntry(result, now + CACHE_TTL_MS)
-                result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: IOException) {
+                if (attempt == 0) {
+                    delay(250L)
+                } else {
+                    health.recordFailure()
+                    return@withContext null
+                }
+            } catch (_: Exception) {
+                return@withContext null
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
         }
+        null
+    }
+
+    fun clearCache() {
+        synchronized(cache) { cache.clear() }
+        mirrorHealth.clear()
     }
 
     private companion object {

@@ -28,6 +28,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v6
+
+      - name: Verify release tag matches app versionName
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG_VER="${REF_NAME#v}"
+          APP_VER="$(python3 -c 'import re; t=open("app/build.gradle.kts", encoding="utf-8").read(); m=re.search(r"versionName\s*=\s*\"([^\"]+)\"", t); print(m.group(1) if m else "")')"
+          echo "Tag version: ${TAG_VER} | app/build.gradle.kts versionName: ${APP_VER}"
+          if [[ -z "${APP_VER}" || "${TAG_VER}" != "${APP_VER}" ]]; then
+            echo "::error::Tag ${REF_NAME} does not match app/build.gradle.kts versionName='${APP_VER}'."
+            exit 1
+          fi
+
       - name: Set up JDK 21 (Temurin)
         uses: actions/setup-java@v6
         with:
@@ -97,7 +114,7 @@ jobs:
           mv "${SIGNED_APK}" "${APK_PATH}"
           echo "Re-signed app-release.apk with configured release keystore."
 
-      - name: Verify APK signature, seed asset, size gate (< 17 MB), and SHA-256
+      - name: Verify APK alignment, signature, seed asset, size gate (< 17 MB), and SHA-256
         run: |
           set -euo pipefail
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
@@ -112,6 +129,7 @@ jobs:
           fi
 
           BUILD_TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
+          "${BUILD_TOOLS}/zipalign" -c -v 4 "${APK_PATH}" | tail -n 5
           "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${APK_PATH}"
           unzip -l "${APK_PATH}" | grep -F "assets/hackertube_seed.ndjson.xz"
 
@@ -119,6 +137,96 @@ jobs:
           cp "${APK_PATH}" release-out/app-release.apk
           (cd release-out && sha256sum app-release.apk > SHA256SUMS.txt)
           cat release-out/SHA256SUMS.txt
+
+      - name: Write build summary (APK size delta, top entries, test totals)
+        if: always()
+        env:
+          REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, urllib.request, xml.etree.ElementTree as ET, zipfile
+
+          summary_path = os.environ["GITHUB_STEP_SUMMARY"]
+          apk_path = "app/build/outputs/apk/release/app-release.apk"
+          max_bytes = 17_000_000
+          baseline_bytes = 16_294_300
+          baseline_label = "v1.0.0"
+
+          repo = os.environ.get("REPO", "")
+          if repo:
+              try:
+                  req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/releases/latest",
+                      headers={
+                          "Accept": "application/vnd.github+json",
+                          "Authorization": f"Bearer {os.environ.get('GITHUB_TOKEN', '')}",
+                          "User-Agent": "HackerTube-CI-Summary",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      rel = json.loads(resp.read().decode("utf-8"))
+                      for asset in rel.get("assets", []):
+                          if asset.get("name") == "app-release.apk" and asset.get("size"):
+                              baseline_bytes = int(asset["size"])
+                              baseline_label = rel.get("tag_name", baseline_label)
+                              break
+              except Exception:
+                  pass
+
+          lines = ["## HackerTube Android CI Summary", ""]
+
+          total_tests = total_fail = total_err = total_skip = 0
+          suite_rows = []
+          for path in sorted(glob.glob("**/build/test-results/**/TEST-*.xml", recursive=True)):
+              try:
+                  root = ET.parse(path).getroot()
+              except ET.ParseError:
+                  continue
+              t = int(root.attrib.get("tests", 0))
+              f = int(root.attrib.get("failures", 0))
+              e = int(root.attrib.get("errors", 0))
+              s = int(root.attrib.get("skipped", 0))
+              total_tests += t
+              total_fail += f
+              total_err += e
+              total_skip += s
+              suite_rows.append((root.attrib.get("name", os.path.basename(path)), t, f, e, s))
+
+          lines.append(f"### Unit Tests: {total_tests} total ({total_fail} failed, {total_err} errors, {total_skip} skipped)")
+          if suite_rows:
+              lines.append("")
+              lines.append("| Suite | Tests | Failures | Errors | Skipped |")
+              lines.append("| --- | ---: | ---: | ---: | ---: |")
+              for name, t, f, e, s in suite_rows:
+                  lines.append(f"| `{name}` | {t} | {f} | {e} | {s} |")
+
+          if os.path.isfile(apk_path):
+              size = os.path.getsize(apk_path)
+              headroom = max_bytes - size
+              delta = size - baseline_bytes
+              status = "PASS" if size < max_bytes else "FAIL"
+              lines.extend([
+                  "",
+                  f"### Release APK ({status})",
+                  f"- Size: **{size:,} bytes** ({size / (1024 * 1024):.2f} MiB)",
+                  f"- Budget: `< {max_bytes:,} bytes` (headroom: **{headroom:+,} bytes**)",
+                  f"- Delta vs `{baseline_label}` (`{baseline_bytes:,} B`): **{delta:+,} bytes**",
+                  "",
+                  "#### Top 10 ZIP Entries (compressed size)",
+                  "| Entry | Compressed | Uncompressed |",
+                  "| --- | ---: | ---: |",
+              ])
+              with zipfile.ZipFile(apk_path) as zf:
+                  infos = sorted(zf.infolist(), key=lambda i: i.compress_size, reverse=True)[:10]
+                  for info in infos:
+                      lines.append(f"| `{info.filename}` | {info.compress_size:,} B | {info.file_size:,} B |")
+          else:
+              lines.extend(["", "### Release APK", "- Not built (previous step failed)."])
+
+          with open(summary_path, "a", encoding="utf-8") as out:
+              out.write("\n".join(lines) + "\n")
+          PY
 
       - name: Upload release APK and checksum artifact
         uses: actions/upload-artifact@v7
@@ -147,13 +255,52 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
       - name: Download release artifacts
         uses: actions/download-artifact@v8
         with:
           name: hackertube-release-apk
           path: release-out
 
-      - name: Create GitHub Release
+      - name: Extract matching section from RELEASE_NOTES.md
+        id: notes
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          tag = os.environ["REF_NAME"]
+          out_path = os.path.join(os.environ["RUNNER_TEMP"], "release_body.md")
+          gh_out = os.environ["GITHUB_OUTPUT"]
+          found = False
+          if os.path.isfile("RELEASE_NOTES.md"):
+              text = open("RELEASE_NOTES.md", encoding="utf-8").read()
+              pattern = rf"(?ms)^##\s+{re.escape(tag)}\s*\n(.*?)(?=^---\s*$|^##\s+|\Z)"
+              m = re.search(pattern, text)
+              if m and m.group(1).strip():
+                  with open(out_path, "w", encoding="utf-8") as f:
+                      f.write(m.group(1).strip() + "\n")
+                  found = True
+          with open(gh_out, "a", encoding="utf-8") as f:
+              f.write(f"found={'true' if found else 'false'}\n")
+          print(f"Release notes section for {tag}: found={found}")
+          PY
+
+      - name: Create GitHub Release (with RELEASE_NOTES.md)
+        if: steps.notes.outputs.found == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            release-out/app-release.apk
+            release-out/SHA256SUMS.txt
+          body_path: ${{ runner.temp }}/release_body.md
+          generate_release_notes: true
+
+      - name: Create GitHub Release (auto-generated notes)
+        if: steps.notes.outputs.found != 'true'
         uses: softprops/action-gh-release@v3
         with:
           files: |

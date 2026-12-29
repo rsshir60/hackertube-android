@@ -22,7 +22,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -83,6 +85,7 @@ fun SettingsScreen(
 
     var sbMirror by remember(settings.sponsorBlockMirrorUrl) { mutableStateOf(settings.sponsorBlockMirrorUrl) }
     var poTokenUrl by remember(settings.poTokenHelperUrl) { mutableStateOf(settings.poTokenHelperUrl) }
+    var confirmResetSettings by remember { mutableStateOf(false) }
 
     LaunchedEffect(statusMsg) {
         statusMsg?.let {
@@ -349,8 +352,33 @@ fun SettingsScreen(
                         Text("Import backup")
                     }
                 }
+                Spacer(Modifier.height(8.dp))
+                TextButton(onClick = { confirmResetSettings = true }) {
+                    Text("Reset settings to defaults", color = colors.danger)
+                }
             }
         }
+    }
+
+    if (confirmResetSettings) {
+        AlertDialog(
+            onDismissRequest = { confirmResetSettings = false },
+            title = { Text("Reset settings?") },
+            text = { Text("Restores appearance, playback, SponsorBlock, and download preferences to defaults. Your library and downloads are kept.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.update { org.hackertube.data.settings.AppSettings() }
+                        vm.postStatus("Settings reset to defaults")
+                        confirmResetSettings = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.danger)
+                ) { Text("Reset", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmResetSettings = false }) { Text("Cancel") }
+            }
+        )
     }
 }
 

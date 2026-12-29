@@ -5,18 +5,23 @@ import androidx.sqlite.db.SimpleSQLiteQuery
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.hackertube.data.db.AreaEntity
 import org.hackertube.data.db.CategoryEntity
+import org.hackertube.data.db.DeArrowCacheEntity
 import org.hackertube.data.db.HackerTubeDatabase
 import org.hackertube.data.db.LibraryStateEntity
 import org.hackertube.data.db.MentionEntity
 import org.hackertube.data.db.PlaylistEntity
 import org.hackertube.data.db.PlaylistVideoEntity
 import org.hackertube.data.db.RecentSearchEntity
+import org.hackertube.data.db.RydCacheEntity
 import org.hackertube.data.db.SponsorCacheEntity
 import org.hackertube.data.db.SyncMetaEntity
 import org.hackertube.data.db.UserPlaylistEntity
@@ -28,7 +33,10 @@ import org.hackertube.data.model.toFtsQuery
 import org.hackertube.data.remote.HackerTubeApiClient
 import org.hackertube.data.remote.toEntity
 import org.hackertube.data.sync.SeedImporter
+import org.hackertube.sponsorblock.DeArrowBranding
+import org.hackertube.sponsorblock.ReturnYouTubeDislikeInfo
 import org.hackertube.sponsorblock.SponsorSegment
+import java.io.IOException
 
 data class AreaWithCategories(
     val area: AreaEntity,
@@ -54,6 +62,20 @@ class CatalogRepository(
     private val json: Json = Json { ignoreUnknownKeys = true }
 ) {
     val importState = seedImporter.state
+
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    fun clearLastError() {
+        _lastError.value = null
+    }
+
+    private fun reportError(err: Throwable, context: String) {
+        _lastError.value = when (err) {
+            is IOException -> "Offline or unreachable ($context)"
+            else -> err.message?.takeIf { it.isNotBlank() } ?: "Error loading $context"
+        }
+    }
 
     suspend fun ensureSeeded(): Boolean = seedImporter.ensureSeeded()
 
@@ -83,10 +105,12 @@ class CatalogRepository(
                 database.taxonomyDao().upsertAreas(areaEntities)
                 database.taxonomyDao().upsertCategories(catEntities)
             }
+            _lastError.value = null
             remote.map { a -> AreaWithCategories(AreaEntity(a.id, a.name, a.count), catEntities.filter { it.areaId == a.id }) }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            reportError(e, "topics")
             emptyList()
         }
     }
@@ -110,23 +134,33 @@ class CatalogRepository(
         hideNews: Boolean = true,
         filter: VideoFilter = VideoFilter()
     ): List<VideoEntity> = withContext(Dispatchers.IO) {
-        val seen = database.libraryDao().getSeenIds()
-        val (sql, args) = buildHackerTubeQuery(filter, hideNews, seen, seed, limit, offset)
+        val (sql, args) = buildHackerTubeQuery(
+            filter = filter,
+            hideNews = hideNews,
+            seed = seed,
+            limit = limit,
+            offset = offset,
+            excludeSeenFromDb = true
+        )
         val local = database.videoDao().queryVideos(SimpleSQLiteQuery(sql, args))
         if (local.isNotEmpty() || database.videoDao().count() > 0) {
+            _lastError.value = null
             return@withContext local
         }
         // Pre-seed live fallback
         try {
+            val seen = database.libraryDao().getSeenIds()
             val likes = database.libraryDao().getLikedIds()
             val dislikes = database.libraryDao().getDislikedIds()
             val remote = api.getFeed(likes, dislikes, seen, seed.toString(), offset, limit)
             val entities = remote.map { it.toEntity() }
             if (entities.isNotEmpty()) database.videoDao().upsertAll(entities)
+            _lastError.value = null
             entities
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            reportError(e, "feed")
             emptyList()
         }
     }
@@ -139,7 +173,10 @@ class CatalogRepository(
     ): List<VideoEntity> = withContext(Dispatchers.IO) {
         val (sql, args) = buildHackerTubeQuery(filter, hideNews, emptyList(), seed = 0, limit = limit, offset = offset)
         val local = database.videoDao().queryVideos(SimpleSQLiteQuery(sql, args))
-        if (local.isNotEmpty() || database.videoDao().count() > 0) return@withContext local
+        if (local.isNotEmpty() || database.videoDao().count() > 0) {
+            _lastError.value = null
+            return@withContext local
+        }
         try {
             val params = buildMap {
                 put("offset", offset.toString())
@@ -155,10 +192,12 @@ class CatalogRepository(
             }
             api.getList(params).map { it.toEntity() }.also {
                 if (it.isNotEmpty()) database.videoDao().upsertAll(it)
+                _lastError.value = null
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            reportError(e, "videos")
             emptyList()
         }
     }
@@ -171,7 +210,8 @@ class CatalogRepository(
                 database.videoDao().searchFts(fts, limit.coerceAtLeast(1), offset.coerceAtLeast(0))
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                reportError(e, "local search")
                 emptyList()
             }
         }
@@ -188,10 +228,13 @@ class CatalogRepository(
                     if (filter.evergreenOnly) put("evergreen", "1")
                     if (filter.sort.wireKey.isNotBlank()) put("sort", filter.sort.wireKey)
                 }
-                api.search(query, params).results.map { it.toEntity() }
+                api.search(query, params).results.map { it.toEntity() }.also {
+                    _lastError.value = null
+                }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                reportError(e, "live search")
                 emptyList()
             }
         }
@@ -205,7 +248,8 @@ class CatalogRepository(
                     api.getPlaylist(slug)
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    reportError(e, "playlist")
                     null
                 } ?: return@withContext null
                 val now = System.currentTimeMillis()
@@ -249,7 +293,8 @@ class CatalogRepository(
                     api.getVideoDetail(vid)
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (localVideo == null) reportError(e, "video details")
                     null
                 }
                 if (remote != null) {
@@ -332,8 +377,8 @@ class CatalogRepository(
             if (entities.isNotEmpty()) database.playlistDao().upsertPlaylists(entities)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            // Archive import already succeeded; playlist metadata refresh is best-effort.
+        } catch (e: Exception) {
+            reportError(e, "playlists sync")
         }
     }
 
@@ -352,9 +397,35 @@ class CatalogRepository(
         )
     }
 
+    suspend fun getCachedRydInfo(vid: String): ReturnYouTubeDislikeInfo? = withContext(Dispatchers.IO) {
+        val row = database.rydCacheDao().get(vid) ?: return@withContext null
+        if (System.currentTimeMillis() - row.fetchedAt > RYD_CACHE_TTL_MS) return@withContext null
+        runCatching { json.decodeFromString<ReturnYouTubeDislikeInfo>(row.infoJson) }.getOrNull()
+    }
+
+    suspend fun cacheRydInfo(vid: String, info: ReturnYouTubeDislikeInfo) = withContext(Dispatchers.IO) {
+        database.rydCacheDao().upsert(
+            RydCacheEntity(vid, json.encodeToString(info), System.currentTimeMillis())
+        )
+    }
+
+    suspend fun getCachedDeArrowBranding(vid: String): DeArrowBranding? = withContext(Dispatchers.IO) {
+        val row = database.deArrowCacheDao().get(vid) ?: return@withContext null
+        if (System.currentTimeMillis() - row.fetchedAt > DEARROW_CACHE_TTL_MS) return@withContext null
+        runCatching { json.decodeFromString<DeArrowBranding>(row.brandingJson) }.getOrNull()
+    }
+
+    suspend fun cacheDeArrowBranding(vid: String, branding: DeArrowBranding) = withContext(Dispatchers.IO) {
+        database.deArrowCacheDao().upsert(
+            DeArrowCacheEntity(vid, json.encodeToString(branding), System.currentTimeMillis())
+        )
+    }
+
     companion object {
         private const val SPONSOR_CACHE_TTL_MS = 12 * 60 * 60 * 1000L
         private const val EMPTY_SPONSOR_CACHE_TTL_MS = 30 * 60 * 1000L
+        private const val RYD_CACHE_TTL_MS = 6 * 60 * 60 * 1000L
+        private const val DEARROW_CACHE_TTL_MS = 12 * 60 * 60 * 1000L
     }
 
     fun observeRecentSearches(): Flow<List<String>> = database.recentSearchDao().observeRecent()

@@ -6,12 +6,15 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.net.Uri
+import android.util.TypedValue
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -37,8 +40,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import kotlinx.coroutines.flow.StateFlow
+import org.hackertube.android.player.PlaybackProgress
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -106,6 +113,7 @@ fun WatchScreen(
     vid: String,
     playlistSlug: String?,
     vm: WatchViewModel,
+    isExpanded: Boolean = false,
     isInPipMode: Boolean = false,
     onShowMessage: (String) -> Unit = {},
     onOpenVideo: (String) -> Unit,
@@ -121,9 +129,12 @@ fun WatchScreen(
     val settings by vm.settings.collectAsState()
     val completedDl by vm.completedDownload.collectAsState()
     val playerController: PlayerController = koinInject()
+    val playerPrefs = remember(ctx) { ctx.getSharedPreferences("player_prefs", Context.MODE_PRIVATE) }
 
     var showControls by remember { mutableStateOf(true) }
     var isFullscreen by remember { mutableStateOf(false) }
+    var zoomVideo by remember { mutableStateOf(false) }
+    var subtitleSizeSp by remember { mutableFloatStateOf(playerPrefs.getFloat("subtitle_size_sp", 15f)) }
     var touchLocked by remember { mutableStateOf(false) }
     var descExpanded by remember { mutableStateOf(false) }
     var showDownloadSheet by remember { mutableStateOf(false) }
@@ -240,14 +251,39 @@ fun WatchScreen(
                         }
                     }
                 }
+                .pointerInput(touchLocked, isFullscreen) {
+                    if (!isFullscreen) return@pointerInput
+                    awaitEachGesture {
+                        do {
+                            val event = awaitPointerEvent()
+                            if (!touchLocked && event.changes.size >= 2) {
+                                val zoom = event.calculateZoom()
+                                if (zoom > 1.12f && !zoomVideo) {
+                                    zoomVideo = true
+                                    gestureHud = "Zoom: Fill"
+                                    event.changes.forEach { it.consume() }
+                                } else if (zoom < 0.88f && zoomVideo) {
+                                    zoomVideo = false
+                                    gestureHud = "Zoom: Fit"
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+                    }
+                }
         ) {
             if (!playerState.audioOnly) {
                 AndroidView(
                     factory = { c ->
                         PlayerView(c).apply {
                             useController = false
-                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            resizeMode = if (zoomVideo && isFullscreen) {
+                                AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                            } else {
+                                AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            }
                             player = playerController.playerOrNull
+                            subtitleView?.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleSizeSp)
                             keepScreenOn = playerState.isPlaying
                         }
                     },
@@ -255,6 +291,13 @@ fun WatchScreen(
                         if (pv.player !== playerController.playerOrNull) {
                             pv.player = playerController.playerOrNull
                         }
+                        val desiredResize = if (zoomVideo && isFullscreen) {
+                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        } else {
+                            AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        }
+                        if (pv.resizeMode != desiredResize) pv.resizeMode = desiredResize
+                        pv.subtitleView?.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleSizeSp)
                         pv.keepScreenOn = playerState.isPlaying
                     },
                     onRelease = { pv ->
@@ -338,7 +381,11 @@ fun WatchScreen(
                     ) {
                         if (!touchLocked) {
                             IconButton(onClick = { if (isFullscreen) isFullscreen = false else onBack() }) {
-                                Icon(HtIcons.Back, contentDescription = "Back", tint = Color.White)
+                                Icon(
+                                    HtIcons.Back,
+                                    contentDescription = if (isFullscreen) "Exit fullscreen" else "Minimize to mini-player",
+                                    tint = Color.White
+                                )
                             }
                             Text(
                                 playerState.selectedQualityLabel,
@@ -401,39 +448,18 @@ fun WatchScreen(
                             }
                         }
 
-                        Column(
+                        WatchSeekBarSection(
+                            progressFlow = vm.playerProgress,
+                            segments = playerState.sponsorSegments,
+                            chapters = playerState.chapters,
+                            isFullscreen = isFullscreen,
+                            onToggleFullscreen = { isFullscreen = !isFullscreen },
+                            onSeek = { playerController.seekTo(it) },
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
                                 .padding(horizontal = 12.dp, vertical = 4.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    "${formatDurationMs(playerState.positionMs)} / ${formatDurationMs(playerState.durationMs)}",
-                                    color = Color.White,
-                                    fontSize = 11.sp
-                                )
-                                IconButton(onClick = { isFullscreen = !isFullscreen }, modifier = Modifier.size(32.dp)) {
-                                    Icon(
-                                        imageVector = if (isFullscreen) HtIcons.FullscreenExit else HtIcons.Fullscreen,
-                                        contentDescription = "Fullscreen",
-                                        tint = Color.White
-                                    )
-                                }
-                            }
-                            SponsorSeekBar(
-                                positionMs = playerState.positionMs,
-                                durationMs = playerState.durationMs,
-                                bufferedMs = playerState.bufferedMs,
-                                segments = playerState.sponsorSegments,
-                                chapters = playerState.chapters,
-                                onSeek = { playerController.seekTo(it) }
-                            )
-                        }
+                        )
                     }
                 }
             }
@@ -461,33 +487,23 @@ fun WatchScreen(
         }
     }
 
-    if (isFullscreen || isInPipMode) {
-        playerBox(Modifier.fillMaxSize())
-    } else {
-        Column(modifier = Modifier.fillMaxSize().background(colors.bg)) {
-            playerBox(Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+    val video = ui.video
+    val displayTitle = ui.deArrow?.title?.takeIf { settings.deArrowEnabled }
+        ?: video?.title
+        ?: ui.streamInfo?.title
+        ?: vid
 
-        val video = ui.video
-        val displayTitle = ui.deArrow?.title?.takeIf { settings.deArrowEnabled }
-            ?: video?.title
-            ?: ui.streamInfo?.title
-            ?: vid
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 40.dp)
-        ) {
-            item {
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                    Text(displayTitle, style = MaterialTheme.typography.titleLarge, color = colors.text)
-                    Spacer(Modifier.height(4.dp))
-                    val statsParts = buildList {
-                        val views = video?.views?.takeIf { it > 0 } ?: ui.streamInfo?.viewCount ?: 0L
-                        if (views > 0) add("${formatCount(views)} views")
-                        val pub = video?.published?.takeIf { it.isNotBlank() } ?: ui.streamInfo?.uploadDate.orEmpty()
-                        if (pub.isNotBlank()) add(pub)
-                        if (video != null && video.hnRecommenders > 0) {
-                            add("${video.hnRecommenders} HN rec${if (video.hnRecommenders == 1) "" else "s"} (${video.hnFirstYear}–${video.hnLastYear})")
+    val metadataContent: @Composable () -> Unit = {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Text(displayTitle, style = MaterialTheme.typography.titleLarge, color = colors.text)
+            Spacer(Modifier.height(4.dp))
+            val statsParts = buildList {
+                val views = video?.views?.takeIf { it > 0 } ?: ui.streamInfo?.viewCount ?: 0L
+                if (views > 0) add("${formatCount(views)} views")
+                val pub = video?.published?.takeIf { it.isNotBlank() } ?: ui.streamInfo?.uploadDate.orEmpty()
+                if (pub.isNotBlank()) add(pub)
+                if (video != null && video.hnRecommenders > 0) {
+                    add("${video.hnRecommenders} HN rec${if (video.hnRecommenders == 1) "" else "s"} (${video.hnFirstYear}–${video.hnLastYear})")
                         }
                     }
                     Text(statsParts.joinToString(" • "), style = MaterialTheme.typography.bodySmall, color = colors.muted)
@@ -648,15 +664,13 @@ fun WatchScreen(
                         }
                     }
 
-                    if (ui.message != null) {
-                        Text(ui.message!!, color = colors.accent, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
-                    }
-                }
-            }
+        }
+    }
 
-            // Tab selector
-            item {
-                val tabs = listOf(
+    val tabContent: LazyListScope.() -> Unit = {
+        // Tab selector
+        item {
+            val tabs = listOf(
                     "HN (${ui.mentions.size})",
                     "Related (${ui.htRelated.size})",
                     "YouTube",
@@ -787,6 +801,47 @@ fun WatchScreen(
                                 Spacer(Modifier.height(3.dp))
                                 Text("${formatCount(c.likeCount.toLong())} likes • ${c.replyCount} replies", color = colors.muted, fontSize = 11.sp)
                             }
+                            if (c.replyCount > 0 && c.repliesPage != null) {
+                                val expanded = c.id in ui.expandedReplyIds
+                                val loadingReplies = c.id in ui.loadingReplyIds
+                                TextButton(
+                                    onClick = { vm.toggleCommentReplies(c) },
+                                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        if (expanded) "Hide replies" else "View ${c.replyCount} ${if (c.replyCount == 1) "reply" else "replies"}",
+                                        color = colors.good,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                                if (expanded) {
+                                    if (loadingReplies) {
+                                        CircularProgressIndicator(
+                                            color = colors.accent,
+                                            modifier = Modifier.padding(start = 12.dp, top = 4.dp).size(18.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        ui.commentReplies[c.id].orEmpty().forEach { rep ->
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(start = 14.dp, top = 6.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(colors.bg2)
+                                                    .padding(8.dp)
+                                            ) {
+                                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                    Text(rep.author, color = if (rep.isChannelOwner) colors.accent else colors.text, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                                    Text(rep.publishedTime, color = colors.muted, fontSize = 10.sp)
+                                                }
+                                                Spacer(Modifier.height(2.dp))
+                                                Text(rep.text, color = colors.text, style = MaterialTheme.typography.bodySmall)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         HorizontalDivider(color = colors.line)
                     }
@@ -822,7 +877,38 @@ fun WatchScreen(
                     }
                 }
             }
+    }
+
+    if (isFullscreen || isInPipMode) {
+        playerBox(Modifier.fillMaxSize())
+    } else if (isExpanded) {
+        // Two-column tablet/desktop Watch layout matching hackertube.org (~62% player + desc, ~38% tabs).
+        Row(modifier = Modifier.fillMaxSize().background(colors.bg)) {
+            Column(
+                modifier = Modifier
+                    .weight(0.62f)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState())
+            ) {
+                playerBox(Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+                metadataContent()
+            }
+            LazyColumn(
+                modifier = Modifier.weight(0.38f).fillMaxHeight(),
+                contentPadding = PaddingValues(bottom = 40.dp),
+                content = tabContent
+            )
         }
+    } else {
+        Column(modifier = Modifier.fillMaxSize().background(colors.bg)) {
+            playerBox(Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 40.dp)
+            ) {
+                item { metadataContent() }
+                tabContent()
+            }
         }
     }
 
@@ -945,6 +1031,17 @@ fun WatchScreen(
                 } else {
                     Spacer(Modifier.height(12.dp))
                 }
+                Text("CAPTION SIZE", color = colors.muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.6.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(12f to "Small", 15f to "Medium", 19f to "Large").forEach { (sp, lbl) ->
+                        HtChip(lbl, subtitleSizeSp == sp, onClick = {
+                            subtitleSizeSp = sp
+                            playerPrefs.edit().putFloat("subtitle_size_sp", sp).apply()
+                        })
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
                 Text("CAPTIONS / SUBTITLES", color = colors.muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.6.sp)
                 Spacer(Modifier.height(6.dp))
                 Row(
@@ -1032,6 +1129,47 @@ fun WatchScreen(
             dismissButton = {
                 TextButton(onClick = { playerController.dismissCaptcha() }) { Text("Cancel") }
             }
+        )
+    }
+}
+
+@Composable
+private fun WatchSeekBarSection(
+    progressFlow: StateFlow<PlaybackProgress>,
+    segments: List<org.hackertube.sponsorblock.SponsorSegment>,
+    chapters: List<org.hackertube.extractor.VideoChapter>,
+    isFullscreen: Boolean,
+    onToggleFullscreen: () -> Unit,
+    onSeek: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val prog by progressFlow.collectAsState()
+    Column(modifier = modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "${formatDurationMs(prog.positionMs)} / ${formatDurationMs(prog.durationMs)}",
+                color = Color.White,
+                fontSize = 11.sp
+            )
+            IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    imageVector = if (isFullscreen) HtIcons.FullscreenExit else HtIcons.Fullscreen,
+                    contentDescription = "Fullscreen",
+                    tint = Color.White
+                )
+            }
+        }
+        SponsorSeekBar(
+            positionMs = prog.positionMs,
+            durationMs = prog.durationMs,
+            bufferedMs = prog.bufferedMs,
+            segments = segments,
+            chapters = chapters,
+            onSeek = onSeek
         )
     }
 }

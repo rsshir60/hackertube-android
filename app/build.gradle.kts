@@ -16,8 +16,8 @@ android {
         applicationId = "org.hackertube.android"
         minSdk = 31
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -58,6 +58,9 @@ android {
                 "/META-INF/DEPENDENCIES",
                 "/META-INF/LICENSE*",
                 "/META-INF/NOTICE*",
+                "/META-INF/androidx/**/LICENSE.txt",
+                "/google/protobuf/*.proto",
+                "org/mozilla/javascript/resources/Messages_*.properties",
                 "DebugProbesKt.bin"
             )
         }
@@ -66,6 +69,8 @@ android {
     androidResources {
         // Keep pre-compressed XZ seed uncompressed in APK so AssetManager opens it zero-copy and zip doesn't double-compress.
         noCompress += listOf("xz")
+        // App UI is English-only; strip 80+ unused library translation tables from resources.arsc.
+        localeFilters += listOf("en")
     }
 }
 

@@ -115,6 +115,9 @@ interface TaxonomyDao {
     @Query("SELECT * FROM areas WHERE id = :id LIMIT 1")
     suspend fun getArea(id: String): AreaEntity?
 
+    @Query("SELECT COUNT(*) FROM areas")
+    suspend fun areaCount(): Int
+
     @Query("SELECT COUNT(*) FROM categories")
     suspend fun categoryCount(): Int
 
@@ -288,6 +291,24 @@ interface SponsorCacheDao {
 }
 
 @Dao
+interface RydCacheDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: RydCacheEntity)
+
+    @Query("SELECT * FROM ryd_cache WHERE vid = :vid LIMIT 1")
+    suspend fun get(vid: String): RydCacheEntity?
+}
+
+@Dao
+interface DeArrowCacheDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: DeArrowCacheEntity)
+
+    @Query("SELECT * FROM dearrow_cache WHERE vid = :vid LIMIT 1")
+    suspend fun get(vid: String): DeArrowCacheEntity?
+}
+
+@Dao
 interface SyncMetaDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun put(meta: SyncMetaEntity)
@@ -306,6 +327,9 @@ interface RecentSearchDao {
 
     @Query("SELECT query FROM recent_searches ORDER BY searchedAt DESC LIMIT 12")
     fun observeRecent(): Flow<List<String>>
+
+    @Query("SELECT * FROM recent_searches ORDER BY searchedAt DESC LIMIT 50")
+    suspend fun getAll(): List<RecentSearchEntity>
 
     @Query("DELETE FROM recent_searches")
     suspend fun clear()

@@ -31,6 +31,7 @@ Thanks for contributing. HackerTube is licensed under **GPL-3.0-or-later**; by s
    ```powershell
    .\gradlew.bat :core:sponsorblock:test :core:extractor:testDebugUnitTest :core:data:testDebugUnitTest :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease
    ```
+   > **Troubleshooting (Windows cache)**: If Gradle prints `Corrupted IndexBlock ... in cache ...\.gradle\caches\journal-1\file-access.bin`, stop Gradle daemons (`.\gradlew.bat --stop`) and delete `~\.gradle\caches\journal-1\file-access.bin` — Gradle rebuilds the journal automatically on the next run.
 
 ## Hard Constraints & Conventions
 

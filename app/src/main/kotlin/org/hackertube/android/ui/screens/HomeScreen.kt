@@ -40,6 +40,7 @@ import org.hackertube.android.ui.components.HorizontalChipBar
 import org.hackertube.android.ui.components.HtChip
 import org.hackertube.android.ui.components.HtIcons
 import org.hackertube.android.ui.components.VideoCard
+import org.hackertube.android.ui.components.VideoCardSkeleton
 import org.hackertube.android.ui.theme.LocalHtColors
 import org.hackertube.android.ui.viewmodel.HomeViewModel
 import org.hackertube.data.model.VideoFilter
@@ -50,6 +51,7 @@ import org.hackertube.data.model.VideoSort
 fun HomeScreen(
     vm: HomeViewModel,
     columns: Int,
+    scrollToTopTick: Int = 0,
     onOpenVideo: (String) -> Unit
 ) {
     val colors = LocalHtColors.current
@@ -58,6 +60,7 @@ fun HomeScreen(
     val importState by vm.importState.collectAsState()
     val libStates by vm.libraryStates.collectAsState()
     val areas by vm.areas.collectAsState()
+    val catalogError by vm.catalogError.collectAsState()
     var showFilters by remember { mutableStateOf(false) }
 
     val gridState = rememberLazyGridState()
@@ -71,6 +74,9 @@ fun HomeScreen(
     LaunchedEffect(nearEnd) {
         if (nearEnd) vm.loadMore()
     }
+    LaunchedEffect(scrollToTopTick) {
+        if (scrollToTopTick > 0) gridState.animateScrollToItem(0)
+    }
 
     Column(modifier = Modifier.fillMaxSize().background(colors.bg)) {
         if (importState.running) {
@@ -83,6 +89,22 @@ fun HomeScreen(
                     trackColor = colors.bg3,
                     modifier = Modifier.fillMaxWidth().height(3.dp)
                 )
+            }
+        }
+
+        catalogError?.let { err ->
+            Row(
+                modifier = Modifier.fillMaxWidth().background(colors.danger.copy(alpha = 0.14f)).padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(err, color = colors.text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 2)
+                androidx.compose.material3.TextButton(onClick = {
+                    vm.clearCatalogError()
+                    vm.refresh(newSeed = false)
+                }) { Text("Retry", color = colors.accent) }
+                androidx.compose.material3.TextButton(onClick = { vm.clearCatalogError() }) {
+                    Text("Dismiss", color = colors.muted)
+                }
             }
         }
 
@@ -150,13 +172,24 @@ fun HomeScreen(
             onRefresh = { vm.refresh(newSeed = true) },
             modifier = Modifier.fillMaxSize()
         ) {
-            if (feed.items.isEmpty() && !feed.loading) {
+            if (feed.items.isEmpty() && (feed.loading || importState.running)) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(columns),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(24.dp),
+                    userScrollEnabled = false,
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(6) { VideoCardSkeleton() }
+                }
+            } else if (feed.items.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(HtIcons.Info, contentDescription = null, tint = colors.muted, modifier = Modifier.size(36.dp))
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            if (importState.running) "Preparing 6,454 curated videos…" else "No videos match these filters.",
+                            "No videos match these filters.",
                             color = colors.muted
                         )
                     }

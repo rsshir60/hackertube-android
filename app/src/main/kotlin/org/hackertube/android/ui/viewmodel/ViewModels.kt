@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.hackertube.android.download.AppDownloadManager
+import org.hackertube.android.download.BatchDownloadRequest
 import org.hackertube.android.player.ActiveQueueItem
 import org.hackertube.android.player.PlayerController
 import org.hackertube.data.backup.BackupManager
@@ -66,6 +67,8 @@ class HomeViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
 
     val importState: StateFlow<SeedImportState> = catalogRepo.importState
+
+    val catalogError: StateFlow<String?> = catalogRepo.lastError
 
     val libraryStates: StateFlow<Map<String, LibraryStateEntity>> = libraryRepo.observeAllStates()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
@@ -137,6 +140,10 @@ class HomeViewModel(
             val saved = libraryRepo.toggleWatchLater(vid)
             _quickToast.value = if (saved) "Saved to Watch later" else "Removed from Watch later"
         }
+    }
+
+    fun clearCatalogError() {
+        catalogRepo.clearLastError()
     }
 
     fun consumeToast() {
@@ -369,6 +376,9 @@ data class WatchUiState(
     val ytCommentsDisabled: Boolean = false,
     val ytCommentsNextPage: Page? = null,
     val ytCommentsLoading: Boolean = false,
+    val commentReplies: Map<String, List<ExtractedComment>> = emptyMap(),
+    val loadingReplyIds: Set<String> = emptySet(),
+    val expandedReplyIds: Set<String> = emptySet(),
     val rydInfo: ReturnYouTubeDislikeInfo? = null,
     val deArrow: DeArrowBranding? = null,
     val downloadOptions: List<DownloadOption> = emptyList(),
@@ -393,6 +403,7 @@ class WatchViewModel(
     private val cookieJar: YouTubeCookieJar
 ) : ViewModel() {
     val playerState = playerController.state
+    val playerProgress = playerController.progress
     val settings = settingsStore.settingsFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
 
     private val _ui = MutableStateFlow(WatchUiState())
@@ -494,14 +505,30 @@ class WatchViewModel(
 
             if (s.returnYouTubeDislikeEnabled) {
                 launch {
+                    catalogRepo.getCachedRydInfo(vid)?.let { cached ->
+                        if (_ui.value.vid == vid && _ui.value.rydInfo == null) {
+                            _ui.value = _ui.value.copy(rydInfo = cached)
+                        }
+                    }
                     val ryd = rydClient.fetchVotes(vid)
-                    _ui.value = _ui.value.copy(rydInfo = ryd)
+                    if (ryd != null) {
+                        catalogRepo.cacheRydInfo(vid, ryd)
+                        if (_ui.value.vid == vid) _ui.value = _ui.value.copy(rydInfo = ryd)
+                    }
                 }
             }
             if (s.deArrowEnabled) {
                 launch {
+                    catalogRepo.getCachedDeArrowBranding(vid)?.let { cached ->
+                        if (_ui.value.vid == vid && _ui.value.deArrow == null) {
+                            _ui.value = _ui.value.copy(deArrow = cached)
+                        }
+                    }
                     val brand = deArrowClient.fetchBranding(vid)
-                    _ui.value = _ui.value.copy(deArrow = brand)
+                    if (brand != null) {
+                        catalogRepo.cacheDeArrowBranding(vid, brand)
+                        if (_ui.value.vid == vid) _ui.value = _ui.value.copy(deArrow = brand)
+                    }
                 }
             }
         }
@@ -537,6 +564,44 @@ class WatchViewModel(
                 is ExtractionResult.NetworkError -> _ui.value = _ui.value.copy(ytCommentsLoading = false, ytCommentsWarning = res.message)
                 is ExtractionResult.RateLimited -> _ui.value = _ui.value.copy(ytCommentsLoading = false, ytCommentsWarning = res.message)
                 is ExtractionResult.Unavailable -> _ui.value = _ui.value.copy(ytCommentsLoading = false, ytCommentsWarning = res.reason)
+            }
+        }
+    }
+
+    fun toggleCommentReplies(comment: ExtractedComment) {
+        val cid = comment.id
+        val cur = _ui.value
+        if (cid in cur.expandedReplyIds) {
+            _ui.value = cur.copy(expandedReplyIds = cur.expandedReplyIds - cid)
+            return
+        }
+        if (cid in cur.commentReplies) {
+            _ui.value = cur.copy(expandedReplyIds = cur.expandedReplyIds + cid)
+            return
+        }
+        val page = comment.repliesPage ?: return
+        val vid = cur.vid
+        if (vid.isBlank() || cid in cur.loadingReplyIds) return
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(
+                loadingReplyIds = _ui.value.loadingReplyIds + cid,
+                expandedReplyIds = _ui.value.expandedReplyIds + cid
+            )
+            val res = extractor.fetchCommentReplies(vid, page)
+            val replies = if (res is ExtractionResult.Success) res.data.comments else emptyList()
+            val warning = when (res) {
+                is ExtractionResult.Success -> res.data.warningMessage
+                is ExtractionResult.CaptchaRequired -> "Verification required for replies"
+                is ExtractionResult.NetworkError -> res.message
+                is ExtractionResult.RateLimited -> res.message
+                is ExtractionResult.Unavailable -> res.reason
+            }
+            if (_ui.value.vid == vid) {
+                _ui.value = _ui.value.copy(
+                    commentReplies = if (replies.isNotEmpty()) _ui.value.commentReplies + (cid to replies) else _ui.value.commentReplies,
+                    loadingReplyIds = _ui.value.loadingReplyIds - cid,
+                    message = if (replies.isEmpty() && warning != null) warning else _ui.value.message
+                )
             }
         }
     }
@@ -652,11 +717,9 @@ class LibraryViewModel(
         val list = watchLater.value
         if (list.isEmpty()) return@launch
         _message.value = "Queueing ${list.size} downloads…"
-        var ok = 0
-        list.forEach { v ->
-            if (downloadManager.enqueueQuickByVideoId(v.vid, v.title, v.channel, v.thumbnailUrl)) ok++
-        }
-        _message.value = "Queued $ok/${list.size} downloads"
+        val reqs = list.map { v -> BatchDownloadRequest(v.vid, v.title, v.channel, v.thumbnailUrl) }
+        val ok = downloadManager.enqueueQuickBatch(reqs)
+        _message.value = "Queued $ok/${list.size} downloads (sequential)"
     }
     fun consumeMessage() {
         _message.value = null

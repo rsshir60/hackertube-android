@@ -138,7 +138,15 @@ data class PlaylistVideoEntity(
     val note: String
 )
 
-@Entity(tableName = "library_state")
+@Entity(
+    tableName = "library_state",
+    indices = [
+        Index(value = ["liked"]),
+        Index(value = ["watchLater"]),
+        Index(value = ["lastWatchedAt"]),
+        Index(value = ["seen"])
+    ]
+)
 data class LibraryStateEntity(
     @PrimaryKey val vid: String,
     val liked: Boolean = false,
@@ -162,7 +170,7 @@ data class UserPlaylistEntity(
 @Entity(
     tableName = "user_playlist_items",
     primaryKeys = ["playlistId", "vid"],
-    indices = [Index(value = ["playlistId", "position"])]
+    indices = [Index(value = ["playlistId", "position"]), Index(value = ["vid"])]
 )
 data class UserPlaylistItemEntity(
     val playlistId: Long,
@@ -207,6 +215,20 @@ data class DownloadEntity(
 data class SponsorCacheEntity(
     @PrimaryKey val vid: String,
     val segmentsJson: String,
+    val fetchedAt: Long
+)
+
+@Entity(tableName = "ryd_cache")
+data class RydCacheEntity(
+    @PrimaryKey val vid: String,
+    val infoJson: String,
+    val fetchedAt: Long
+)
+
+@Entity(tableName = "dearrow_cache")
+data class DeArrowCacheEntity(
+    @PrimaryKey val vid: String,
+    val brandingJson: String,
     val fetchedAt: Long
 )
 

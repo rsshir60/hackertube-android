@@ -1,6 +1,7 @@
 package org.hackertube.data.sync
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabaseCorruptException
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -65,9 +66,17 @@ class SeedImporter(
 
     suspend fun ensureSeeded(): Boolean = withContext(Dispatchers.IO) {
         importMutex.withLock {
-            val alreadySeeded = database.syncMetaDao().get(KEY_SEED_VERSION) == CURRENT_SEED_VERSION
-            val videoCount = database.videoDao().count()
-            if (alreadySeeded && videoCount >= 6000) {
+            val alreadySeeded = try {
+                database.syncMetaDao().get(KEY_SEED_VERSION) == CURRENT_SEED_VERSION &&
+                    database.videoDao().count() >= 6000 &&
+                    database.taxonomyDao().areaCount() > 0 &&
+                    database.taxonomyDao().categoryCount() > 0 &&
+                    database.mentionDao().count() > 0
+            } catch (_: SQLiteDatabaseCorruptException) {
+                _state.value = SeedImportState(error = "Catalog database corrupted; attempting recovery…")
+                false
+            }
+            if (alreadySeeded) {
                 _state.value = SeedImportState(completed = true, progress = 1f, stage = "Ready")
                 return@withLock true
             }
@@ -148,163 +157,193 @@ class SeedImporter(
             }
         }
 
-        XZInputStream(BufferedInputStream(inputStream, 32 * 1024)).use { xz ->
-            BufferedReader(InputStreamReader(xz, Charsets.UTF_8), 32 * 1024).use { reader ->
-                var line = reader.readLine()
-                while (line != null) {
-                    if (line.isNotBlank()) {
-                        val obj = json.parseToJsonElement(line).jsonObject
-                        when (obj["t"]?.jsonPrimitive?.content) {
-                            "meta" -> generated = obj["generated"]?.jsonPrimitive?.content ?: generated
-                            "a" -> {
-                                val d = obj["d"]!!.jsonArray
-                                areas += AreaEntity(
-                                    id = d[0].str(),
-                                    name = d[1].str(),
-                                    videoCount = d[2].int()
-                                )
-                            }
-                            "c" -> {
-                                val d = obj["d"]!!.jsonArray
-                                categories += CategoryEntity(
-                                    id = d[0].str(),
-                                    areaId = d[1].str(),
-                                    name = d[2].str(),
-                                    description = d[3].str(),
-                                    videoCount = d[4].int()
-                                )
-                            }
-                            "v" -> {
-                                val d = obj["d"]!!.jsonArray
-                                val vid = d[0].str()
-                                vidIds += vid
-                                val pub = d[15].str()
-                                videos += VideoEntity(
-                                    vid = vid,
-                                    title = d[1].str(),
-                                    channel = d[2].str(),
-                                    summary = d[3].str(),
-                                    whyHn = d[4].str(),
-                                    contentType = d[5].str(),
-                                    level = d[6].str(),
-                                    shelfLife = d[7].str(),
-                                    primaryTopic = d[8].str(),
-                                    tagsCsv = d[9].str(),
-                                    areaIdsCsv = d[10].str(),
-                                    categoryIdsCsv = d[11].str(),
-                                    durationS = d[12].long(),
-                                    views = d[13].long(),
-                                    likes = d[14].long(),
-                                    published = pub,
-                                    publishedYear = pub.take(4).toIntOrNull() ?: 0,
-                                    thumbnailUrl = "https://i.ytimg.com/vi/$vid/hq2.jpg",
-                                    hnMentions = d[16].int(),
-                                    hnRecommenders = d[17].int(),
-                                    hnRecMonths = d[18].int(),
-                                    hnStrongRecs = d[19].int(),
-                                    hnFirstYear = d[20].int(),
-                                    hnLastYear = d[21].int(),
-                                    hnLastRec = d[22].str(),
-                                    hnScore = d[23].double(),
-                                    topQuoteText = d[24].str(),
-                                    topQuoteCommentId = d[25].long(),
-                                    topQuoteYear = d[26].str(),
-                                    detailFetched = false,
-                                    updatedAt = now
-                                )
-                                if (videos.size >= 500) flushVideos()
-                            }
-                            "r" -> {
-                                flushVideos()
-                                val d = obj["d"]!!.jsonArray
-                                val src = d[0].str()
-                                d[1].jsonArray.forEach { pair ->
-                                    val pa = pair.jsonArray
-                                    related += RelatedEdgeEntity(src, pa[0].str(), pa[1].double())
-                                }
-                                if (related.size >= 1500) flushRelated()
-                            }
-                            "p" -> {
-                                flushRelated()
-                                val d = obj["d"]!!.jsonArray
-                                val slug = d[0].str()
-                                val items = d[9].jsonArray
-                                playlists += PlaylistEntity(
-                                    slug = slug,
-                                    title = d[1].str(),
-                                    tier = d[2].str(),
-                                    kind = d[3].str(),
-                                    pitch = d[4].str(),
-                                    intro = d[5].str(),
-                                    minutes = d[6].int(),
-                                    count = d[7].int(),
-                                    coverVidsCsv = d[8].str(),
-                                    syncedAt = now
-                                )
-                                items.forEachIndexed { idx, item ->
-                                    val arr = item.jsonArray
-                                    playlistVideos += PlaylistVideoEntity(slug, arr[0].str(), idx, arr[1].str())
-                                }
-                            }
-                            "s" -> obj["d"]!!.jsonArray.forEach { stories += it.str() }
-                            "au" -> obj["d"]!!.jsonArray.forEach { authors += it.str() }
-                            "m" -> {
-                                val d = obj["d"]!!.jsonArray
-                                val vIdx = d[0].int()
-                                if (vIdx in vidIds.indices) {
-                                    val text = d[8].str()
-                                    val qElem = d[7]
-                                    val quote = when (qElem) {
-                                        is JsonArray -> {
-                                            if (qElem.size >= 2) {
-                                                val start = qElem[0].int()
-                                                val len = qElem[1].int()
-                                                if (start >= 0 && len >= 0 && len <= text.length - start) {
-                                                    text.substring(start, start + len)
-                                                } else ""
-                                            } else ""
+        // Drop FTS4 sync triggers during bulk video load to avoid double-indexing, then rebuild + restore.
+        val sqliteDb = database.openHelper.writableDatabase
+        dropFtsTriggers(sqliteDb)
+        try {
+            XZInputStream(BufferedInputStream(inputStream, 32 * 1024)).use { xz ->
+                BufferedReader(InputStreamReader(xz, Charsets.UTF_8), 32 * 1024).use { reader ->
+                    var line = reader.readLine()
+                    while (line != null) {
+                        if (line.isNotBlank()) {
+                            val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull()
+                            if (obj != null) {
+                                when (obj["t"]?.jsonPrimitive?.content) {
+                                    "meta" -> generated = obj["generated"]?.jsonPrimitive?.content ?: generated
+                                    "a" -> {
+                                        val d = obj["d"] as? JsonArray
+                                        if (d != null && d.size >= 3) {
+                                            areas += AreaEntity(
+                                                id = d[0].str(),
+                                                name = d[1].str(),
+                                                videoCount = d[2].int()
+                                            )
                                         }
-                                        else -> qElem.str()
                                     }
-                                    val auIdx = d[2].int()
-                                    val stIdx = d[4].int()
-                                    mentions += MentionEntity(
-                                        id = d[1].long(),
-                                        vid = vidIds[vIdx],
-                                        author = authors.getOrElse(auIdx) { "" },
-                                        ym = d[3].str(),
-                                        storyTitle = stories.getOrElse(stIdx) { "" },
-                                        stance = d[5].str(),
-                                        why = d[6].str(),
-                                        quote = quote,
-                                        text = text
-                                    )
-                                    if (mentions.size >= 600) flushMentions()
+                                    "c" -> {
+                                        val d = obj["d"] as? JsonArray
+                                        if (d != null && d.size >= 5) {
+                                            categories += CategoryEntity(
+                                                id = d[0].str(),
+                                                areaId = d[1].str(),
+                                                name = d[2].str(),
+                                                description = d[3].str(),
+                                                videoCount = d[4].int()
+                                            )
+                                        }
+                                    }
+                                    "v" -> {
+                                        val d = obj["d"] as? JsonArray
+                                        if (d != null && d.size >= 27) {
+                                            val vid = d[0].str()
+                                            vidIds += vid
+                                            val pub = d[15].str()
+                                            videos += VideoEntity(
+                                                vid = vid,
+                                                title = d[1].str(),
+                                                channel = d[2].str(),
+                                                summary = d[3].str(),
+                                                whyHn = d[4].str(),
+                                                contentType = d[5].str(),
+                                                level = d[6].str(),
+                                                shelfLife = d[7].str(),
+                                                primaryTopic = d[8].str(),
+                                                tagsCsv = d[9].str(),
+                                                areaIdsCsv = d[10].str(),
+                                                categoryIdsCsv = d[11].str(),
+                                                durationS = d[12].long(),
+                                                views = d[13].long(),
+                                                likes = d[14].long(),
+                                                published = pub,
+                                                publishedYear = pub.take(4).toIntOrNull() ?: 0,
+                                                thumbnailUrl = "https://i.ytimg.com/vi/$vid/hq2.jpg",
+                                                hnMentions = d[16].int(),
+                                                hnRecommenders = d[17].int(),
+                                                hnRecMonths = d[18].int(),
+                                                hnStrongRecs = d[19].int(),
+                                                hnFirstYear = d[20].int(),
+                                                hnLastYear = d[21].int(),
+                                                hnLastRec = d[22].str(),
+                                                hnScore = d[23].double(),
+                                                topQuoteText = d[24].str(),
+                                                topQuoteCommentId = d[25].long(),
+                                                topQuoteYear = d[26].str(),
+                                                detailFetched = false,
+                                                updatedAt = now
+                                            )
+                                            if (videos.size >= 500) flushVideos()
+                                        }
+                                    }
+                                    "r" -> {
+                                        flushVideos()
+                                        val d = obj["d"] as? JsonArray
+                                        if (d != null && d.size >= 2) {
+                                            val src = d[0].str()
+                                            (d[1] as? JsonArray)?.forEach { pair ->
+                                                val pa = pair as? JsonArray
+                                                if (pa != null && pa.size >= 2) {
+                                                    related += RelatedEdgeEntity(src, pa[0].str(), pa[1].double())
+                                                }
+                                            }
+                                            if (related.size >= 1500) flushRelated()
+                                        }
+                                    }
+                                    "p" -> {
+                                        flushRelated()
+                                        val d = obj["d"] as? JsonArray
+                                        if (d != null && d.size >= 10) {
+                                            val slug = d[0].str()
+                                            val items = d[9] as? JsonArray
+                                            playlists += PlaylistEntity(
+                                                slug = slug,
+                                                title = d[1].str(),
+                                                tier = d[2].str(),
+                                                kind = d[3].str(),
+                                                pitch = d[4].str(),
+                                                intro = d[5].str(),
+                                                minutes = d[6].int(),
+                                                count = d[7].int(),
+                                                coverVidsCsv = d[8].str(),
+                                                syncedAt = now
+                                            )
+                                            items?.forEachIndexed { idx, item ->
+                                                val arr = item as? JsonArray
+                                                if (arr != null && arr.size >= 2) {
+                                                    playlistVideos += PlaylistVideoEntity(slug, arr[0].str(), idx, arr[1].str())
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "s" -> (obj["d"] as? JsonArray)?.forEach { stories += it.str() }
+                                    "au" -> (obj["d"] as? JsonArray)?.forEach { authors += it.str() }
+                                    "m" -> {
+                                        val d = obj["d"] as? JsonArray
+                                        if (d != null && d.size >= 9) {
+                                            val vIdx = d[0].int()
+                                            if (vIdx in vidIds.indices) {
+                                                val text = d[8].str()
+                                                val qElem = d[7]
+                                                val quote = when (qElem) {
+                                                    is JsonArray -> {
+                                                        if (qElem.size >= 2) {
+                                                            val start = qElem[0].int()
+                                                            val len = qElem[1].int()
+                                                            if (start >= 0 && len >= 0 && len <= text.length - start) {
+                                                                text.substring(start, start + len)
+                                                            } else ""
+                                                        } else ""
+                                                    }
+                                                    else -> qElem.str()
+                                                }
+                                                val auIdx = d[2].int()
+                                                val stIdx = d[4].int()
+                                                mentions += MentionEntity(
+                                                    id = d[1].long(),
+                                                    vid = vidIds[vIdx],
+                                                    author = authors.getOrElse(auIdx) { "" },
+                                                    ym = d[3].str(),
+                                                    storyTitle = stories.getOrElse(stIdx) { "" },
+                                                    stance = d[5].str(),
+                                                    why = d[6].str(),
+                                                    quote = quote,
+                                                    text = text
+                                                )
+                                                if (mentions.size >= 600) flushMentions()
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
+                        line = reader.readLine()
                     }
-                    line = reader.readLine()
                 }
             }
-        }
 
-        flushVideos()
-        flushRelated()
-        flushMentions()
+            flushVideos()
+            flushRelated()
+            flushMentions()
 
-        _state.value = SeedImportState(running = true, progress = 0.93f, stage = "Finalizing search index…")
-        database.withTransaction {
-            if (areas.isNotEmpty()) database.taxonomyDao().upsertAreas(areas)
-            if (categories.isNotEmpty()) database.taxonomyDao().upsertCategories(categories)
-            if (playlists.isNotEmpty()) database.playlistDao().upsertPlaylists(playlists)
-            if (playlistVideos.isNotEmpty()) database.playlistDao().upsertPlaylistVideos(playlistVideos)
-            database.videoDao().rebuildFts()
-            database.syncMetaDao().put(SyncMetaEntity(KEY_SEED_VERSION, CURRENT_SEED_VERSION))
-            database.syncMetaDao().put(SyncMetaEntity(KEY_ARCHIVE_DATE, generated))
-            database.syncMetaDao().put(SyncMetaEntity(KEY_VIDEO_COUNT, importedVideos.toString()))
-            database.syncMetaDao().put(SyncMetaEntity(KEY_MENTION_COUNT, importedMentions.toString()))
-            database.syncMetaDao().put(SyncMetaEntity(KEY_LAST_SYNC, now.toString()))
+            _state.value = SeedImportState(running = true, progress = 0.93f, stage = "Finalizing search index…")
+            database.withTransaction {
+                if (areas.isNotEmpty()) database.taxonomyDao().upsertAreas(areas)
+                if (categories.isNotEmpty()) database.taxonomyDao().upsertCategories(categories)
+                if (playlists.isNotEmpty()) database.playlistDao().upsertPlaylists(playlists)
+                if (playlistVideos.isNotEmpty()) database.playlistDao().upsertPlaylistVideos(playlistVideos)
+                database.videoDao().rebuildFts()
+                database.syncMetaDao().put(SyncMetaEntity(KEY_SEED_VERSION, CURRENT_SEED_VERSION))
+                database.syncMetaDao().put(SyncMetaEntity(KEY_ARCHIVE_DATE, generated))
+                database.syncMetaDao().put(SyncMetaEntity(KEY_VIDEO_COUNT, importedVideos.toString()))
+                database.syncMetaDao().put(SyncMetaEntity(KEY_MENTION_COUNT, importedMentions.toString()))
+                database.syncMetaDao().put(SyncMetaEntity(KEY_LAST_SYNC, now.toString()))
+            }
+            try {
+                sqliteDb.execSQL("PRAGMA optimize")
+            } catch (_: Exception) {
+                // Best-effort SQLite query planner refresh.
+            }
+        } finally {
+            recreateFtsTriggers(sqliteDb)
         }
             _state.value = SeedImportState(completed = true, progress = 1f, stage = "Ready")
         } catch (e: CancellationException) {
@@ -324,6 +363,7 @@ class SeedImporter(
                 var videoCount = 0
                 var mentionCount = 0
                 var relatedCount = 0
+                var skippedBadLines = 0
 
                 suspend fun flushVideoBatch(batch: MutableList<VideoEntity>) {
                     if (batch.isEmpty()) return
@@ -361,10 +401,15 @@ class SeedImporter(
                                     var line = reader.readLine()
                                     while (line != null) {
                                         if (line.isNotBlank()) {
-                                            val entity = json.decodeFromString<ArchiveVideoDto>(line).toEntity(now)
-                                            if (entity.vid.isNotBlank()) {
-                                                batch += entity
-                                                if (batch.size >= 500) flushVideoBatch(batch)
+                                            val dto = decodeArchiveVideo(json, line)
+                                            if (dto == null) {
+                                                skippedBadLines++
+                                            } else {
+                                                val entity = dto.toEntity(now)
+                                                if (entity.vid.isNotBlank()) {
+                                                    batch += entity
+                                                    if (batch.size >= 500) flushVideoBatch(batch)
+                                                }
                                             }
                                         }
                                         line = reader.readLine()
@@ -377,18 +422,23 @@ class SeedImporter(
                                     var line = reader.readLine()
                                     while (line != null) {
                                         if (line.isNotBlank()) {
-                                            val entity = json.decodeFromString<ArchiveMentionDto>(line).toEntity()
-                                            if (entity.hnCommentIdValid()) {
-                                                batch += entity
-                                                if (batch.size >= 600) {
-                                                    val copy = batch.toList(); batch.clear()
-                                                    database.withTransaction { database.mentionDao().upsertAll(copy) }
-                                                    mentionCount += copy.size
-                                                    _state.value = SeedImportState(
-                                                        running = true,
-                                                        progress = 0.4f + (mentionCount / 40000f).coerceAtMost(0.55f),
-                                                        stage = "Updating HN comments ($mentionCount)…"
-                                                    )
+                                            val dto = runCatching { json.decodeFromString<ArchiveMentionDto>(line) }.getOrNull()
+                                            if (dto == null) {
+                                                skippedBadLines++
+                                            } else {
+                                                val entity = dto.toEntity()
+                                                if (entity.hnCommentIdValid()) {
+                                                    batch += entity
+                                                    if (batch.size >= 600) {
+                                                        val copy = batch.toList(); batch.clear()
+                                                        database.withTransaction { database.mentionDao().upsertAll(copy) }
+                                                        mentionCount += copy.size
+                                                        _state.value = SeedImportState(
+                                                            running = true,
+                                                            progress = 0.4f + (mentionCount / 40000f).coerceAtMost(0.55f),
+                                                            stage = "Updating HN comments ($mentionCount)…"
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -405,8 +455,10 @@ class SeedImporter(
                                     var line = reader.readLine()
                                     while (line != null) {
                                         if (line.isNotBlank()) {
-                                            val row = json.decodeFromString<ArchiveRelatedRowDto>(line)
-                                            if (row.vid.isNotBlank()) {
+                                            val row = runCatching { json.decodeFromString<ArchiveRelatedRowDto>(line) }.getOrNull()
+                                            if (row == null) {
+                                                skippedBadLines++
+                                            } else if (row.vid.isNotBlank()) {
                                                 row.related.forEach { pair ->
                                                     if (pair.vid.isNotBlank()) {
                                                         batch += RelatedEdgeEntity(row.vid, pair.vid, pair.sharedRecommenders)
@@ -445,13 +497,34 @@ class SeedImporter(
                     }
                     database.syncMetaDao().put(SyncMetaEntity(KEY_LAST_SYNC, now.toString()))
                 }
-                _state.value = SeedImportState(completed = true, progress = 1f, stage = "Updated")
+                val stageLabel = if (skippedBadLines > 0) "Updated ($skippedBadLines skipped)" else "Updated"
+                _state.value = SeedImportState(completed = true, progress = 1f, stage = stageLabel)
             } catch (e: CancellationException) {
                 _state.value = SeedImportState()
                 throw e
             } catch (e: Exception) {
                 _state.value = SeedImportState(error = e.message ?: "Archive import failed")
                 throw e
+            }
+        }
+    }
+
+    private fun dropFtsTriggers(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        FTS_TRIGGER_NAMES.forEach { name ->
+            try {
+                db.execSQL("DROP TRIGGER IF EXISTS `$name`")
+            } catch (_: Exception) {
+                // Trigger may not exist on fresh/partial schema.
+            }
+        }
+    }
+
+    private fun recreateFtsTriggers(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        FTS_TRIGGER_DDL.forEach { sql ->
+            try {
+                db.execSQL(sql)
+            } catch (_: Exception) {
+                // Leave schema usable even if trigger recreation fails.
             }
         }
     }
@@ -471,5 +544,21 @@ class SeedImporter(
         const val KEY_VIDEO_COUNT = "video_count"
         const val KEY_MENTION_COUNT = "mention_count"
         const val KEY_LAST_SYNC = "last_sync"
+
+        internal fun decodeArchiveVideo(json: Json, line: String): ArchiveVideoDto? =
+            runCatching { json.decodeFromString<ArchiveVideoDto>(line) }.getOrNull()
+
+        private val FTS_TRIGGER_NAMES = listOf(
+            "room_fts_content_sync_videos_fts_BEFORE_UPDATE",
+            "room_fts_content_sync_videos_fts_BEFORE_DELETE",
+            "room_fts_content_sync_videos_fts_AFTER_UPDATE",
+            "room_fts_content_sync_videos_fts_AFTER_INSERT"
+        )
+        private val FTS_TRIGGER_DDL = listOf(
+            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_videos_fts_BEFORE_UPDATE BEFORE UPDATE ON `videos` BEGIN DELETE FROM `videos_fts` WHERE `docid`=OLD.`rowid`; END",
+            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_videos_fts_BEFORE_DELETE BEFORE DELETE ON `videos` BEGIN DELETE FROM `videos_fts` WHERE `docid`=OLD.`rowid`; END",
+            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_videos_fts_AFTER_UPDATE AFTER UPDATE ON `videos` BEGIN INSERT INTO `videos_fts`(`docid`, `title`, `channel`, `summary`, `whyHn`, `primaryTopic`, `tagsCsv`, `topQuoteText`) VALUES (NEW.`rowid`, NEW.`title`, NEW.`channel`, NEW.`summary`, NEW.`whyHn`, NEW.`primaryTopic`, NEW.`tagsCsv`, NEW.`topQuoteText`); END",
+            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_videos_fts_AFTER_INSERT AFTER INSERT ON `videos` BEGIN INSERT INTO `videos_fts`(`docid`, `title`, `channel`, `summary`, `whyHn`, `primaryTopic`, `tagsCsv`, `topQuoteText`) VALUES (NEW.`rowid`, NEW.`title`, NEW.`channel`, NEW.`summary`, NEW.`whyHn`, NEW.`primaryTopic`, NEW.`tagsCsv`, NEW.`topQuoteText`); END"
+        )
     }
 }

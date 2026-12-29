@@ -1,0 +1,27 @@
+name: Feature Request
+description: Suggest an improvement while keeping the APK strictly under 17 MB.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Keep in mind HackerTube enforces a strict **< 17,000,000 byte** release APK budget and **GPL-3.0-or-later** license compatibility.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      placeholder: What friction are you hitting today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)

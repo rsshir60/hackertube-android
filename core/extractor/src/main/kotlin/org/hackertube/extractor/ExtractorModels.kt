@@ -85,7 +85,8 @@ data class ExtractedComment(
     val isPinned: Boolean,
     val isChannelOwner: Boolean,
     val isHeartedByUploader: Boolean,
-    val isEdited: Boolean
+    val isEdited: Boolean,
+    val repliesPage: Page? = null
 )
 
 data class CommentsPage(
@@ -157,6 +158,7 @@ sealed interface ExtractionResult<out T> {
 interface VideoExtractor {
     suspend fun fetchStream(videoId: String, bypassCache: Boolean = false): ExtractionResult<ExtractedStreamInfo>
     suspend fun fetchComments(videoId: String, nextPage: Page? = null): ExtractionResult<CommentsPage>
+    suspend fun fetchCommentReplies(videoId: String, repliesPage: Page): ExtractionResult<CommentsPage>
     suspend fun searchYouTube(query: String, nextPage: Page? = null): ExtractionResult<SearchPage>
     fun invalidate(videoId: String)
     fun clearCache()

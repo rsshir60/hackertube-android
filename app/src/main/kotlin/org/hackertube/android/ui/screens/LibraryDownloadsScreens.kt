@@ -21,8 +21,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -61,6 +63,8 @@ import org.hackertube.android.ui.theme.LocalHtColors
 import org.hackertube.android.ui.viewmodel.DownloadsViewModel
 import org.hackertube.android.ui.viewmodel.LibraryViewModel
 import org.hackertube.android.util.formatBytes
+import org.hackertube.android.util.formatEta
+import org.hackertube.data.db.DownloadEntity
 import org.hackertube.data.db.UserPlaylistEntity
 import org.hackertube.data.model.ThumbnailSource
 import org.hackertube.data.model.thumbnailUrlFor
@@ -85,6 +89,8 @@ fun LibraryScreen(
     var tab by remember { mutableIntStateOf(0) }
     var newPlaylistName by remember { mutableStateOf("") }
     var selectedPlaylist by remember { mutableStateOf<UserPlaylistEntity?>(null) }
+    var confirmClearHistory by remember { mutableStateOf(false) }
+    var playlistPendingDelete by remember { mutableStateOf<UserPlaylistEntity?>(null) }
 
     LaunchedEffect(message) {
         message?.let {
@@ -153,7 +159,7 @@ fun LibraryScreen(
                 if (history.isEmpty()) EmptyHint("Your watch history is empty.")
                 else LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
                     item {
-                        TextButton(onClick = { vm.clearHistory() }) { Text("Clear history", color = colors.danger) }
+                        TextButton(onClick = { confirmClearHistory = true }) { Text("Clear history", color = colors.danger) }
                     }
                     items(history.distinctBy { it.vid }, key = { it.vid }) { v ->
                         VideoCard(v, thumbnailSource, onClick = { onOpenVideo(v.vid) })
@@ -174,10 +180,7 @@ fun LibraryScreen(
                                     Text(activePl.name, style = MaterialTheme.typography.titleLarge, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text("${plVideos.size} video${if (plVideos.size == 1) "" else "s"}", style = MaterialTheme.typography.bodySmall, color = colors.muted)
                                 }
-                                IconButton(onClick = {
-                                    vm.deletePlaylist(activePl.id)
-                                    selectedPlaylist = null
-                                }) {
+                                IconButton(onClick = { playlistPendingDelete = activePl }) {
                                     Icon(HtIcons.Delete, contentDescription = "Delete playlist", tint = colors.muted)
                                 }
                             }
@@ -277,7 +280,7 @@ fun LibraryScreen(
                                     Text(pl.name, style = MaterialTheme.typography.titleMedium, color = colors.text)
                                     if (pl.description.isNotBlank()) Text(pl.description, style = MaterialTheme.typography.bodySmall, color = colors.muted)
                                 }
-                                IconButton(onClick = { vm.deletePlaylist(pl.id) }) {
+                                IconButton(onClick = { playlistPendingDelete = pl }) {
                                     Icon(HtIcons.Delete, contentDescription = "Delete playlist", tint = colors.muted)
                                 }
                             }
@@ -286,6 +289,47 @@ fun LibraryScreen(
                 }
             }
         }
+    }
+
+    if (confirmClearHistory) {
+        AlertDialog(
+            onDismissRequest = { confirmClearHistory = false },
+            title = { Text("Clear watch history?") },
+            text = { Text("This removes your local watch history and resume positions.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.clearHistory()
+                        confirmClearHistory = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.danger)
+                ) { Text("Clear", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearHistory = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    playlistPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { playlistPendingDelete = null },
+            title = { Text("Delete \"${target.name}\"?") },
+            text = { Text("Removes this custom playlist and its saved list of videos.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.deletePlaylist(target.id)
+                        if (selectedPlaylist?.id == target.id) selectedPlaylist = null
+                        playlistPendingDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.danger)
+                ) { Text("Delete", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { playlistPendingDelete = null }) { Text("Cancel") }
+            }
+        )
     }
 }
 
@@ -300,6 +344,8 @@ fun DownloadsScreen(
     val ctx = LocalContext.current
     val downloads by vm.downloads.collectAsState()
     val totalBytes by vm.totalBytes.collectAsState()
+    var pendingDelete by remember { mutableStateOf<DownloadEntity?>(null) }
+    var deleteDiskFile by remember { mutableStateOf(true) }
 
     Column(modifier = Modifier.fillMaxSize().background(colors.bg)) {
         Row(
@@ -356,11 +402,12 @@ fun DownloadsScreen(
                                     fontWeight = FontWeight.Medium
                                 )
                                 if (item.status == "DOWNLOADING") {
-                                    Text(
-                                        "${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)} • ${formatBytes(item.speedBytesPerSec)}/s",
-                                        color = colors.muted,
-                                        fontSize = 11.sp
-                                    )
+                                    val eta = formatEta((item.totalBytes - item.downloadedBytes).coerceAtLeast(0L), item.speedBytesPerSec)
+                                    val line = buildString {
+                                        append("${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)} • ${formatBytes(item.speedBytesPerSec)}/s")
+                                        if (eta.isNotEmpty()) append(" • $eta")
+                                    }
+                                    Text(line, color = colors.muted, fontSize = 11.sp)
                                 }
                                 if (item.errorMessage != null) {
                                     Text(item.errorMessage!!, color = colors.danger, fontSize = 11.sp, maxLines = 2)
@@ -394,7 +441,10 @@ fun DownloadsScreen(
                                     Icon(HtIcons.Share, contentDescription = "Share file", tint = colors.text)
                                 }
                             }
-                            IconButton(onClick = { vm.delete(item.id, deleteFile = true) }) {
+                            IconButton(onClick = {
+                                deleteDiskFile = true
+                                pendingDelete = item
+                            }) {
                                 Icon(HtIcons.Delete, contentDescription = "Delete", tint = colors.muted)
                             }
                         }
@@ -411,6 +461,38 @@ fun DownloadsScreen(
                 }
             }
         }
+    }
+
+    pendingDelete?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Remove download?") },
+            text = {
+                Column {
+                    Text(item.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable { deleteDiskFile = !deleteDiskFile }
+                    ) {
+                        Checkbox(checked = deleteDiskFile, onCheckedChange = { deleteDiskFile = it })
+                        Text("Also delete file from device storage")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.delete(item.id, deleteFile = deleteDiskFile)
+                        pendingDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.danger)
+                ) { Text("Remove", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+            }
+        )
     }
 }
 

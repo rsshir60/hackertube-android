@@ -1,5 +1,10 @@
 package org.hackertube.android.ui.components
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -40,10 +46,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import kotlinx.coroutines.flow.StateFlow
+import org.hackertube.android.player.PlaybackProgress
+import org.hackertube.android.util.formatDurationMs
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -380,17 +394,55 @@ fun StanceBadge(stance: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
+fun VideoCardSkeleton(modifier: Modifier = Modifier) {
+    val colors = LocalHtColors.current
+    val transition = rememberInfiniteTransition(label = "skeleton")
+    val alpha by transition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 0.9f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 750),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "skeletonAlpha"
+    )
+    Column(modifier = modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(12.dp))
+                .background(colors.bg2.copy(alpha = alpha))
+        )
+        Spacer(Modifier.height(10.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .height(14.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(colors.bg2.copy(alpha = alpha))
+        )
+        Spacer(Modifier.height(6.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.58f)
+                .height(12.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(colors.bg2.copy(alpha = alpha))
+        )
+    }
+}
+
+@Composable
 fun MiniPlayer(
     playerState: PlayerUiState,
+    progressFlow: StateFlow<PlaybackProgress>,
     onExpand: () -> Unit,
     onTogglePlay: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = LocalHtColors.current
-    val progress = if (playerState.durationMs > 0L) {
-        (playerState.positionMs.toFloat() / playerState.durationMs.toFloat()).coerceIn(0f, 1f)
-    } else 0f
 
     Surface(
         modifier = modifier
@@ -400,12 +452,7 @@ fun MiniPlayer(
         shadowElevation = 6.dp
     ) {
         Column {
-            LinearProgressIndicator(
-                progress = { progress },
-                modifier = Modifier.fillMaxWidth().height(2.dp),
-                color = colors.accent,
-                trackColor = colors.bg3
-            )
+            MiniPlayerProgressBar(progressFlow)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -462,6 +509,21 @@ fun MiniPlayer(
 }
 
 @Composable
+private fun MiniPlayerProgressBar(progressFlow: StateFlow<PlaybackProgress>) {
+    val colors = LocalHtColors.current
+    val prog by progressFlow.collectAsState()
+    val fraction = if (prog.durationMs > 0L) {
+        (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+    LinearProgressIndicator(
+        progress = { fraction },
+        modifier = Modifier.fillMaxWidth().height(2.dp),
+        color = colors.accent,
+        trackColor = colors.bg3
+    )
+}
+
+@Composable
 fun SponsorSeekBar(
     positionMs: Long,
     durationMs: Long,
@@ -474,6 +536,8 @@ fun SponsorSeekBar(
     val colors = LocalHtColors.current
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableStateOf(0f) }
+    var widthPx by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
 
     val fraction = if (dragging) dragFraction else if (durationMs > 0L) {
         (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
@@ -481,11 +545,16 @@ fun SponsorSeekBar(
     val bufFraction = if (durationMs > 0L) {
         (bufferedMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
+    val scrubMs = (dragFraction * durationMs).toLong().coerceAtLeast(0L)
+    val activeChapter = remember(scrubMs, chapters) {
+        chapters.lastOrNull { it.startMs <= scrubMs }?.title.orEmpty()
+    }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(28.dp)
+            .onSizeChanged { widthPx = it.width }
             .pointerInput(durationMs) {
                 detectTapGestures { offset ->
                     if (durationMs > 0L) {
@@ -513,6 +582,34 @@ fun SponsorSeekBar(
             },
         contentAlignment = Alignment.Center
     ) {
+        if (dragging && durationMs > 0L) {
+            val pillLabel = if (activeChapter.isNotBlank()) {
+                "${formatDurationMs(scrubMs)} • $activeChapter"
+            } else {
+                formatDurationMs(scrubMs)
+            }
+            val estHalfWidth = with(density) { 48.dp.roundToPx() }
+            val maxOffset = (widthPx - estHalfWidth * 2).coerceAtLeast(0)
+            val offsetX = ((dragFraction * widthPx).toInt() - estHalfWidth).coerceIn(0, maxOffset)
+            val offsetY = with(density) { (-34).dp.roundToPx() }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .offset { IntOffset(offsetX, offsetY) }
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xE6141414))
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = pillLabel,
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
         Canvas(modifier = Modifier.fillMaxWidth().height(20.dp)) {
             val cy = size.height / 2f
             val trackH = 4.dp.toPx()

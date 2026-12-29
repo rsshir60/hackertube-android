@@ -32,6 +32,24 @@ fun formatBytes(bytes: Long): String = when {
     else -> "$bytes B"
 }
 
+fun formatEta(remainingBytes: Long, speedBytesPerSec: Long): String {
+    if (remainingBytes <= 0L || speedBytesPerSec <= 0L) return ""
+    val secs = (remainingBytes / speedBytesPerSec).coerceAtLeast(1L)
+    return when {
+        secs >= 3600L -> String.format(Locale.US, "%dh %dm left", secs / 3600L, (secs % 3600L) / 60L)
+        secs >= 60L -> String.format(Locale.US, "%dm %02ds left", secs / 60L, secs % 60L)
+        else -> "${secs}s left"
+    }
+}
+
+const val MIN_PIP_ASPECT_RATIO = 1f / 2.39f
+const val MAX_PIP_ASPECT_RATIO = 2.39f
+
+fun clampPipAspectRatio(width: Int, height: Int): Float {
+    if (width <= 0 || height <= 0) return 16f / 9f
+    return (width.toFloat() / height.toFloat()).coerceIn(MIN_PIP_ASPECT_RATIO, MAX_PIP_ASPECT_RATIO)
+}
+
 fun sanitizeFileName(name: String): String =
     name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
         .trim('.', ' ')

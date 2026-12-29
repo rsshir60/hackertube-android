@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import org.hackertube.android.download.AppDownloadManager
+import org.hackertube.android.download.BatchDownloadRequest
 import org.hackertube.android.player.ActiveQueueItem
 import org.hackertube.android.player.PlayerController
 import org.hackertube.android.ui.components.FilterSheet
@@ -374,11 +375,16 @@ fun PlaylistDetailScreen(
                     IconButton(onClick = {
                         batchStatus = "Queueing ${items.size} downloads…"
                         scope.launch {
-                            var ok = 0
-                            items.forEach { item ->
-                                if (downloadManager.enqueueQuickByVideoId(item.video.vid, item.video.title, item.video.channel, thumbnailUrlFor(item.video.vid, thumbnailSource))) ok++
+                            val reqs = items.map { item ->
+                                BatchDownloadRequest(
+                                    vid = item.video.vid,
+                                    title = item.video.title,
+                                    channel = item.video.channel,
+                                    thumbnailUrl = thumbnailUrlFor(item.video.vid, thumbnailSource)
+                                )
                             }
-                            batchStatus = "Queued $ok/${items.size} downloads"
+                            val ok = downloadManager.enqueueQuickBatch(reqs)
+                            batchStatus = "Queued $ok/${items.size} downloads (sequential)"
                         }
                     }) {
                         Icon(HtIcons.Download, contentDescription = "Download all", tint = colors.text)

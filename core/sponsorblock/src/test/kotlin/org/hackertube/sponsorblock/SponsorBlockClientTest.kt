@@ -189,4 +189,88 @@ class SponsorBlockClientTest {
             }
         }
     }
+
+    @Test
+    fun retriesOnceOn503AndEnforces429Cooldown() = runTest {
+        MockWebServer().use { server ->
+            val vid = "jbkSRLYSojo"
+            server.enqueue(MockResponse().setResponseCode(503).addHeader("Retry-After", "0"))
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """[{"videoID":"$vid","segments":[{"segment":[1.0,5.0],"UUID":"r1","category":"sponsor","actionType":"skip"}]}]"""
+                )
+            )
+            server.enqueue(MockResponse().setResponseCode(429).addHeader("Retry-After", "60"))
+            server.start()
+
+            val client = SponsorBlockClient(OkHttpClient(), defaultBaseUrl = server.url("/").toString())
+            val recovered = client.fetchSegments(vid)
+            assertEquals(listOf("r1"), recovered.map { it.uuid })
+            assertEquals(2, server.requestCount)
+
+            // 429 triggers cooldown so the subsequent miss does not hit the server again.
+            assertTrue(client.fetchSegments("otherVideo1", bypassCache = false).isEmpty())
+            assertEquals(3, server.requestCount)
+            assertTrue(client.fetchSegments("otherVideo2", bypassCache = false).isEmpty())
+            assertEquals(3, server.requestCount)
+        }
+    }
+
+    @Test
+    fun rydAndDeArrowRetryOn503AndClearCache() = runTest {
+        MockWebServer().use { server ->
+            val vid = "jbkSRLYSojo"
+            server.enqueue(MockResponse().setResponseCode(503).addHeader("Retry-After", "0"))
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"id":"$vid","likes":42,"dislikes":3,"rating":4.7,"viewCount":1000}"""
+                )
+            )
+            server.enqueue(MockResponse().setResponseCode(503).addHeader("Retry-After", "0"))
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"$vid":{"titles":[{"title":"Fixed Title","original":false,"votes":3}],"thumbnails":[]}}"""
+                )
+            )
+            server.start()
+
+            val ryd = ReturnYouTubeDislikeClient(OkHttpClient(), baseUrl = server.url("/").toString())
+            assertEquals(42L, ryd.fetchVotes(vid)?.likes)
+            assertEquals(2, server.requestCount)
+            ryd.clearCache()
+
+            val deArrow = DeArrowClient(OkHttpClient(), defaultBaseUrl = server.url("/").toString())
+            assertEquals("Fixed Title", deArrow.fetchBranding(vid)?.title)
+            assertEquals(4, server.requestCount)
+            deArrow.clearCache()
+        }
+    }
+
+    @Test
+    fun lruEvictsColdEntriesWhileKeepingHotEntry() = runTest {
+        MockWebServer().use { server ->
+            repeat(260) {
+                server.enqueue(MockResponse().setResponseCode(404))
+            }
+            server.start()
+
+            val client = SponsorBlockClient(OkHttpClient(), defaultBaseUrl = server.url("/").toString())
+            client.fetchSegments("hotVid00001")
+            // Fill 255 more entries (total 256) and touch hotVid00001 so it stays MRU.
+            for (i in 1..255) {
+                client.fetchSegments("vid_%07d".format(i))
+            }
+            val countBeforeTouch = server.requestCount
+            client.fetchSegments("hotVid00001")
+            assertEquals(countBeforeTouch, server.requestCount)
+
+            // Adding one more entry should evict vid_0000001, NOT hotVid00001.
+            client.fetchSegments("vid_new0001")
+            val countAfterEvict = server.requestCount
+            client.fetchSegments("hotVid00001")
+            assertEquals(countAfterEvict, server.requestCount)
+            client.fetchSegments("vid_0000001")
+            assertEquals(countAfterEvict + 1, server.requestCount)
+        }
+    }
 }

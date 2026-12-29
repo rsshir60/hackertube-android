@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
+import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +24,7 @@ import okhttp3.Request
 import org.hackertube.android.HackerTubeApp
 import org.hackertube.android.MainActivity
 import org.hackertube.android.util.formatBytes
+import org.hackertube.android.util.formatEta
 import org.hackertube.android.util.isYouTubeHost
 import org.hackertube.android.util.sanitizeFileName
 import org.hackertube.data.db.DownloadDao
@@ -38,6 +40,7 @@ import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.RandomAccessFile
 
 class DownloadWorker(
@@ -164,7 +167,7 @@ class DownloadWorker(
             if (!subtitleUrl.isNullOrBlank()) {
                 val subExt = resolveSubtitleExtension(subtitleUrl)
                 val subFile = File(applicationContext.filesDir, "subtitles/${row.vid}.${row.subtitleLang ?: "en"}.$subExt")
-                runCatching {
+                try {
                     subFile.parentFile?.mkdirs()
                     downloadSimple(subtitleUrl, subFile)
                     if (subFile.exists() && subFile.length() > 0L) {
@@ -172,16 +175,24 @@ class DownloadWorker(
                     } else {
                         subFile.delete()
                     }
-                }.onFailure { subFile.delete() }
+                } catch (e: CancellationException) {
+                    subFile.delete()
+                    throw e
+                } catch (_: Exception) {
+                    subFile.delete()
+                }
             }
 
             // Cache SponsorBlock segments for offline playback!
-            runCatching {
+            try {
                 val s = settingsStore.current()
                 if (s.sponsorBlockEnabled) {
                     val segs = sponsorBlockClient.fetchSegments(row.vid, baseUrl = s.sponsorBlockMirrorUrl)
                     catalogRepo.cacheSponsorSegments(row.vid, segs)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
             }
 
             val finalSize = finalFile.length()
@@ -209,12 +220,18 @@ class DownloadWorker(
                     downloadDao.updateStatus(downloadId, "PAUSED", null)
                 }
                 Result.success()
+            } else if (isTransientFailure(e) && runAttemptCount < MAX_TRANSIENT_RETRIES) {
+                downloadDao.updateStatus(downloadId, "QUEUED", "Retrying after network error…")
+                Result.retry()
             } else {
                 downloadDao.updateStatus(downloadId, "FAILED", e.message ?: "Download failed")
                 Result.failure()
             }
         }
     }
+
+    private fun isTransientFailure(e: Throwable): Boolean =
+        e is IOException || (e is StreamHttpException && e.code in 500..599)
 
     private data class RefreshedUrls(
         val videoUrl: String?,
@@ -347,6 +364,7 @@ class DownloadWorker(
                         val buf = ByteArray(64 * 1024)
                         var read = input.read(buf)
                         var current = existing
+                        var smoothedSpeed = 0L
                         while (read >= 0) {
                             if (isStopped) throw InterruptedException("Paused by user")
                             out.write(buf, 0, read)
@@ -355,21 +373,22 @@ class DownloadWorker(
                             val now = System.currentTimeMillis()
                             if (now - lastEmit >= 500L) {
                                 val dt = (now - lastTime).coerceAtLeast(1L)
-                                val speed = ((current - lastBytes) * 1000L) / dt
+                                val instantSpeed = ((current - lastBytes) * 1000L) / dt
+                                smoothedSpeed = if (smoothedSpeed <= 0L) instantSpeed else {
+                                    ((smoothedSpeed * 7L) + (instantSpeed * 3L)) / 10L
+                                }
                                 lastEmit = now
                                 lastTime = now
                                 lastBytes = current
                                 val agg = baseDownloaded + current
                                 val pct = if (effTotal > 0L) ((agg * 100L) / effTotal).toInt().coerceIn(0, 99) else 0
-                                downloadDao.updateProgress(downloadId, agg, effTotal, speed, "DOWNLOADING")
-                                trySetForeground(
-                                    buildForegroundInfo(
-                                        downloadId,
-                                        title,
-                                        pct,
-                                        "${formatBytes(agg)} / ${formatBytes(effTotal)} • ${formatBytes(speed)}/s"
-                                    )
-                                )
+                                val eta = formatEta((effTotal - agg).coerceAtLeast(0L), smoothedSpeed)
+                                val statusLine = buildString {
+                                    append("${formatBytes(agg)} / ${formatBytes(effTotal)} • ${formatBytes(smoothedSpeed)}/s")
+                                    if (eta.isNotEmpty()) append(" • $eta")
+                                }
+                                downloadDao.updateProgress(downloadId, agg, effTotal, smoothedSpeed, "DOWNLOADING")
+                                trySetForeground(buildForegroundInfo(downloadId, title, pct, statusLine))
                             }
                             read = input.read(buf)
                         }
@@ -417,7 +436,7 @@ class DownloadWorker(
                         } ?: error("Could not open SAF output stream")
                         return doc.uri
                     } catch (e: Exception) {
-                        runCatching { doc.delete() }
+                        try { doc.delete() } catch (_: Exception) {}
                         throw e
                     }
                 }
@@ -443,18 +462,22 @@ class DownloadWorker(
             resolver.update(itemUri, values, null, null)
             return itemUri
         } catch (e: Exception) {
-            runCatching { resolver.delete(itemUri, null, null) }
+            try { resolver.delete(itemUri, null, null) } catch (_: Exception) {}
             throw e
         }
     }
 
     private suspend fun trySetForeground(info: ForegroundInfo) {
         // Android 12+ throws ForegroundServiceStartNotAllowedException (IllegalStateException)
-        // when a worker starts or updates FGS from the background; Android 15+ caps dataSync at 6h.
+        // when a worker starts or updates FGS from the background; Android 15+ caps dataSync at 6h
+        // and may throw ForegroundServiceDidNotStartInTimeException (RemoteServiceException).
         try {
             setForeground(info)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: IllegalStateException) {
         } catch (_: SecurityException) {
+        } catch (_: RuntimeException) {
         }
     }
 
@@ -468,6 +491,7 @@ class DownloadWorker(
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val cancelPi = WorkManager.getInstance(applicationContext).createCancelPendingIntent(id)
         val notification = NotificationCompat.Builder(applicationContext, HackerTubeApp.CH_DOWNLOADS)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(title)
@@ -476,6 +500,7 @@ class DownloadWorker(
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pi)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Pause / Cancel", cancelPi)
             .build()
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ForegroundInfo(downloadId.hashCode(), notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -486,5 +511,6 @@ class DownloadWorker(
 
     companion object {
         const val KEY_DOWNLOAD_ID = "download_id"
+        private const val MAX_TRANSIENT_RETRIES = 3
     }
 }

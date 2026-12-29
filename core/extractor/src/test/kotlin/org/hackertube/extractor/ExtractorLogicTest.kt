@@ -183,4 +183,48 @@ class ExtractorLogicTest {
         assertEquals("de.10", options[2].audioTrackId)
         assertEquals("es.10", options[3].audioTrackId)
     }
+
+    @Test
+    fun poTokenProviderCachesInvalidatesAndAppliesNegativeBackoff() {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"visitorData":"vis1","playerRequestPoToken":"pot1","streamingDataPoToken":"spot1"}"""
+                )
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"visitorData":"vis2","playerRequestPoToken":"pot2","streamingDataPoToken":"spot2"}"""
+                )
+            )
+            server.enqueue(MockResponse().setResponseCode(500))
+            server.start()
+
+            val provider = HttpPoTokenProvider(OkHttpClient(), endpointProvider = { server.url("/").toString() })
+            val first = provider.getWebClientPoToken("jbkSRLYSojo")
+            assertEquals("pot1", first?.playerRequestPoToken)
+            assertEquals("spot1", provider.getCachedPoToken("jbkSRLYSojo")?.streamingDataPoToken)
+            assertEquals(1, server.requestCount)
+
+            // Cache hit does not refetch.
+            assertEquals("vis1", provider.getWebClientPoToken("jbkSRLYSojo")?.visitorData)
+            assertEquals(1, server.requestCount)
+
+            // Invalidate clears only that video's cached token.
+            provider.invalidate("jbkSRLYSojo")
+            assertNull(provider.getCachedPoToken("jbkSRLYSojo"))
+            assertEquals("pot2", provider.getWebClientPoToken("jbkSRLYSojo")?.playerRequestPoToken)
+            assertEquals(2, server.requestCount)
+
+            // 500 activates negative backoff so immediate retry does not hammer helper.
+            provider.invalidate("jbkSRLYSojo")
+            assertNull(provider.getWebClientPoToken("jbkSRLYSojo"))
+            assertEquals(3, server.requestCount)
+            assertNull(provider.getWebClientPoToken("otherVideo1"))
+            assertEquals(3, server.requestCount)
+
+            // clear() resets cooldown and cache.
+            provider.clear()
+        }
+    }
 }
